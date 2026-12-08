@@ -2014,6 +2014,68 @@ PCIBus *pci_find_bus_nr(PCIBus *bus, int bus_num)
     return NULL;
 }
 
+void pci_bus_set_remote_cfg_ops(PCIBus *bus,
+                                const PCIBusRemoteCfgOps *ops,
+                                void *opaque)
+{
+    bus->remote_cfg_ops = ops;
+    bus->remote_cfg_opaque = opaque;
+}
+
+bool pci_bridge_bus_in_range(PCIDevice *dev, int bus_num)
+{
+    return pci_secondary_bus_in_range(dev, bus_num);
+}
+
+PCIBus *pci_find_remote_cfg_bus(PCIBus *bus, int bus_num)
+{
+    PCIBus *sec;
+
+    if (!bus) {
+        return NULL;
+    }
+
+    if (pci_bus_num(bus) == bus_num) {
+        return bus->remote_cfg_ops ? bus : NULL;
+    }
+
+    if (!pci_bus_is_root(bus) &&
+        !pci_secondary_bus_in_range(bus->parent_dev, bus_num)) {
+        return NULL;
+    }
+
+    if (bus->remote_cfg_ops) {
+        return bus;
+    }
+
+    for (; bus; bus = sec) {
+        QLIST_FOREACH(sec, &bus->child, sibling) {
+            if (pci_bus_is_root(sec)) {
+                if (pci_bus_num(sec) == bus_num) {
+                    return sec->remote_cfg_ops ? sec : NULL;
+                }
+                if (pci_root_bus_in_range(sec, bus_num)) {
+                    break;
+                }
+            } else {
+                if (sec->remote_cfg_ops &&
+                    (pci_bus_num(sec) == bus_num ||
+                     pci_secondary_bus_in_range(sec->parent_dev, bus_num))) {
+                    return sec;
+                }
+                if (pci_bus_num(sec) == bus_num) {
+                    return NULL;
+                }
+                if (pci_secondary_bus_in_range(sec->parent_dev, bus_num)) {
+                    break;
+                }
+            }
+        }
+    }
+
+    return NULL;
+}
+
 void pci_for_each_bus_depth_first(PCIBus *bus, pci_bus_ret_fn begin,
                                   pci_bus_fn end, void *parent_state)
 {

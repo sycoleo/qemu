@@ -125,9 +125,21 @@ uint32_t pci_host_config_read_common(PCIDevice *pci_dev, uint32_t addr,
 
 void pci_data_write(PCIBus *s, uint32_t addr, uint32_t val, unsigned len)
 {
-    PCIDevice *pci_dev = pci_dev_find_by_addr(s, addr);
+    uint8_t bus_num = addr >> 16;
+    uint8_t devfn = addr >> 8;
     uint32_t config_addr = addr & (PCI_CONFIG_SPACE_SIZE - 1);
+    PCIBus *remote_bus = pci_find_remote_cfg_bus(s, bus_num);
+    PCIDevice *pci_dev;
 
+    if (remote_bus) {
+        remote_bus->remote_cfg_ops->cfg_write(remote_bus->remote_cfg_opaque,
+                                              bus_num, devfn, config_addr,
+                                              PCI_CONFIG_SPACE_SIZE,
+                                              val, len);
+        return;
+    }
+
+    pci_dev = pci_dev_find_by_addr(s, addr);
     if (!pci_dev) {
         trace_pci_cfg_write("empty", extract32(addr, 16, 8),
                             extract32(addr, 11, 5), extract32(addr, 8, 3),
@@ -141,9 +153,19 @@ void pci_data_write(PCIBus *s, uint32_t addr, uint32_t val, unsigned len)
 
 uint32_t pci_data_read(PCIBus *s, uint32_t addr, unsigned len)
 {
-    PCIDevice *pci_dev = pci_dev_find_by_addr(s, addr);
+    uint8_t bus_num = addr >> 16;
+    uint8_t devfn = addr >> 8;
     uint32_t config_addr = addr & (PCI_CONFIG_SPACE_SIZE - 1);
+    PCIBus *remote_bus = pci_find_remote_cfg_bus(s, bus_num);
+    PCIDevice *pci_dev;
 
+    if (remote_bus) {
+        return remote_bus->remote_cfg_ops->cfg_read(
+            remote_bus->remote_cfg_opaque, bus_num, devfn, config_addr,
+            PCI_CONFIG_SPACE_SIZE, len);
+    }
+
+    pci_dev = pci_dev_find_by_addr(s, addr);
     if (!pci_dev) {
         trace_pci_cfg_read("empty", extract32(addr, 16, 8),
                            extract32(addr, 11, 5), extract32(addr, 8, 3),

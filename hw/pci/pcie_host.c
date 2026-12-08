@@ -20,6 +20,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/pci/pci_bus.h"
 #include "hw/pci/pci_device.h"
 #include "hw/pci/pcie_host.h"
 #include "qemu/module.h"
@@ -37,14 +38,25 @@ static void pcie_mmcfg_data_write(void *opaque, hwaddr mmcfg_addr,
 {
     PCIExpressHost *e = opaque;
     PCIBus *s = e->pci.bus;
-    PCIDevice *pci_dev = pcie_dev_find_by_mmcfg_addr(s, mmcfg_addr);
-    uint32_t addr;
+    uint8_t bus_num = PCIE_MMCFG_BUS(mmcfg_addr);
+    uint8_t devfn = PCIE_MMCFG_DEVFN(mmcfg_addr);
+    uint32_t addr = PCIE_MMCFG_CONFOFFSET(mmcfg_addr);
+    PCIBus *remote_bus = pci_find_remote_cfg_bus(s, bus_num);
+    PCIDevice *pci_dev;
     uint32_t limit;
 
+    if (remote_bus) {
+        remote_bus->remote_cfg_ops->cfg_write(remote_bus->remote_cfg_opaque,
+                                              bus_num, devfn, addr,
+                                              PCIE_CONFIG_SPACE_SIZE,
+                                              val, len);
+        return;
+    }
+
+    pci_dev = pcie_dev_find_by_mmcfg_addr(s, mmcfg_addr);
     if (!pci_dev) {
         return;
     }
-    addr = PCIE_MMCFG_CONFOFFSET(mmcfg_addr);
     limit = pci_config_size(pci_dev);
     pci_host_config_write_common(pci_dev, addr, limit, val, len);
 }
@@ -55,14 +67,23 @@ static uint64_t pcie_mmcfg_data_read(void *opaque,
 {
     PCIExpressHost *e = opaque;
     PCIBus *s = e->pci.bus;
-    PCIDevice *pci_dev = pcie_dev_find_by_mmcfg_addr(s, mmcfg_addr);
-    uint32_t addr;
+    uint8_t bus_num = PCIE_MMCFG_BUS(mmcfg_addr);
+    uint8_t devfn = PCIE_MMCFG_DEVFN(mmcfg_addr);
+    uint32_t addr = PCIE_MMCFG_CONFOFFSET(mmcfg_addr);
+    PCIBus *remote_bus = pci_find_remote_cfg_bus(s, bus_num);
+    PCIDevice *pci_dev;
     uint32_t limit;
 
+    if (remote_bus) {
+        return remote_bus->remote_cfg_ops->cfg_read(
+            remote_bus->remote_cfg_opaque, bus_num, devfn, addr,
+            PCIE_CONFIG_SPACE_SIZE, len);
+    }
+
+    pci_dev = pcie_dev_find_by_mmcfg_addr(s, mmcfg_addr);
     if (!pci_dev) {
         return ~0x0;
     }
-    addr = PCIE_MMCFG_CONFOFFSET(mmcfg_addr);
     limit = pci_config_size(pci_dev);
     return pci_host_config_read_common(pci_dev, addr, limit, len);
 }

@@ -795,6 +795,30 @@
   'data': { 'socket': 'SocketAddress', 'device': 'str' } }
 
 ##
+# @PcieRemoteSwitchProperties:
+#
+# Properties for pcie-remote-switch objects.
+#
+# @usp: the ID of the PCIe switch Upstream Port device to expose
+#
+# @path: transport endpoint path (e.g. Unix domain socket path)
+#
+# @transport: transport backend name (default: "unix")
+#
+# @server: true to listen for connections, false to connect (default: true)
+#
+# @timeout-ms: synchronous I/O timeout in milliseconds (default: 5000)
+#
+# Since: 8.2
+##
+{ 'struct': 'PcieRemoteSwitchProperties',
+  'data': { 'usp': 'str',
+            'path': 'str',
+            '*transport': 'str',
+            '*server': 'bool',
+            '*timeout-ms': 'uint32' } }
+
+##
 # @RngProperties:
 #
 # Properties for objects of classes derived from rng.
@@ -954,6 +978,7 @@
     'secret',
     { 'name': 'secret_keyring',
       'if': 'CONFIG_SECRET_KEYRING' },
+    'pcie-remote-switch',
     'sev-guest',
     'thread-context',
     's390-pv-guest',
@@ -1022,6 +1047,7 @@
       'secret':                     'SecretProperties',
       'secret_keyring':             { 'type': 'SecretKeyringProperties',
                                       'if': 'CONFIG_SECRET_KEYRING' },
+      'pcie-remote-switch':         'PcieRemoteSwitchProperties',
       'sev-guest':                  'SevGuestProperties',
       'thread-context':             'ThreadContextProperties',
       'throttle-group':             'ThrottleGroupProperties',

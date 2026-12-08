@@ -8,6 +8,12 @@ pci_ss.add(when: 'CONFIG_PXB', if_true: files('pci_expander_bridge.c'),
                                if_false: files('pci_expander_bridge_stubs.c'))
 pci_ss.add(when: 'CONFIG_XIO3130', if_true: files('xio3130_upstream.c', 'xio3130_downstream.c'))
 pci_ss.add(when: 'CONFIG_CXL', if_true: files('cxl_root_port.c', 'cxl_upstream.c', 'cxl_downstream.c'))
+pci_ss.add(when: 'CONFIG_PCIE_REMOTE_BRIDGE', if_true: files(
+    'pcie_remote_transport.c',
+    'pcie_remote_transport_unix.c',
+    'pcie_remote_bridge.c',
+    'pcie_remote_switch.c',
+))
 
 # Sun4u
 pci_ss.add(when: 'CONFIG_SIMBA', if_true: files('simba.c'))

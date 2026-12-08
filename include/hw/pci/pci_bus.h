@@ -30,11 +30,21 @@ enum PCIBusFlags {
 
 #define PCI_NO_PASID UINT32_MAX
 
+typedef struct PCIBusRemoteCfgOps {
+    uint32_t (*cfg_read)(void *opaque, uint8_t bus_num, uint8_t devfn,
+                         uint32_t addr, uint32_t limit, unsigned len);
+    void (*cfg_write)(void *opaque, uint8_t bus_num, uint8_t devfn,
+                      uint32_t addr, uint32_t limit, uint32_t val,
+                      unsigned len);
+} PCIBusRemoteCfgOps;
+
 struct PCIBus {
     BusState qbus;
     enum PCIBusFlags flags;
     const PCIIOMMUOps *iommu_ops;
     void *iommu_opaque;
+    const PCIBusRemoteCfgOps *remote_cfg_ops;
+    void *remote_cfg_opaque;
     uint8_t devfn_min;
     uint32_t slot_reserved_mask;
     pci_set_irq_fn set_irq;
@@ -56,6 +66,12 @@ struct PCIBus {
 
     Notifier machine_done;
 };
+
+void pci_bus_set_remote_cfg_ops(PCIBus *bus,
+                                const PCIBusRemoteCfgOps *ops,
+                                void *opaque);
+PCIBus *pci_find_remote_cfg_bus(PCIBus *bus, int bus_num);
+bool pci_bridge_bus_in_range(PCIDevice *dev, int bus_num);
 
 static inline bool pci_bus_is_cxl(PCIBus *bus)
 {

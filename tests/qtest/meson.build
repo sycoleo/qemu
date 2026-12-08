@@ -78,6 +78,13 @@ qtests_i386 = \
   (targetos != 'windows' and                                                                \
    config_all_devices.has_key('CONFIG_ACPI_ERST') ? ['erst-test'] : []) +                   \
   (config_all_devices.has_key('CONFIG_PCIE_PORT') and                                       \
+   config_all_devices.has_key('CONFIG_PCIE_REMOTE_BRIDGE') and                              \
+   config_all_devices.has_key('CONFIG_XIO3130') and                                         \
+   config_all_devices.has_key('CONFIG_EDU') and                                             \
+   config_all_devices.has_key('CONFIG_PCI_TESTDEV') and                                     \
+   config_all_devices.has_key('CONFIG_Q35') and                                             \
+   targetos != 'windows' ? ['pcie-remote-bridge-test'] : []) +                              \
+  (config_all_devices.has_key('CONFIG_PCIE_PORT') and                                       \
    config_all_devices.has_key('CONFIG_VIRTIO_NET') and                                      \
    config_all_devices.has_key('CONFIG_Q35') and                                             \
    config_all_devices.has_key('CONFIG_VIRTIO_PCI') and                                      \
