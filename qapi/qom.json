@@ -800,6 +800,14 @@
 # Properties for pcie-remote-switch objects.
 #
 # @usp: the ID of the PCIe switch Upstream Port device to expose
+#     (mutually exclusive with @switch)
+#
+# @switch: the ID of a pcie-switch device whose USP port is exposed
+#     (mutually exclusive with @usp)
+#
+# @station: station index on @switch (0..19, default: 0)
+#
+# @port: port index within @station (0..3, default: 0)
 #
 # @path: transport endpoint path (e.g. Unix domain socket path)
 #
@@ -812,7 +820,10 @@
 # Since: 8.2
 ##
 { 'struct': 'PcieRemoteSwitchProperties',
-  'data': { 'usp': 'str',
+  'data': { '*usp': 'str',
+            '*switch': 'str',
+            '*station': 'uint32',
+            '*port': 'uint32',
             'path': 'str',
             '*transport': 'str',
             '*server': 'bool',

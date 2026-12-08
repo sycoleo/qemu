@@ -428,6 +428,485 @@ static void test_custom_switch_usp(void)
     rmdir(tmpdir);
 }
 
+/* Switch MMIO layout constants (matching pcie_switch.h) */
+#define SW_MMIO_BASE            UINT64_C(0xf0000000)
+#define SW_LUT_MAGIC            0x5053574CU
+#define SW_LUT_VERSION          0x00010000U
+#define SW_LUT_REG_MAGIC        0x0000U
+#define SW_LUT_REG_VERSION      0x0004U
+#define SW_LUT_REG_NUM_ST       0x0008U
+#define SW_LUT_REG_PORTS_ST     0x000CU
+#define SW_LUT_REG_TOTAL_PORTS  0x0010U
+#define SW_LUT_ENTRY_BASE       0x1000U
+#define SW_LUT_ENTRY_STRIDE     0x0040U
+#define SW_LUT_OFF_CTRL         0x00U
+#define SW_LUT_OFF_BUS_NUM      0x04U
+#define SW_LUT_OFF_IO_WIN       0x08U
+#define SW_LUT_OFF_IO_UPPER     0x0CU
+#define SW_LUT_OFF_MEM_WIN      0x10U
+#define SW_LUT_OFF_PREF_WIN     0x14U
+#define SW_LUT_OFF_PREF_BASE_U  0x18U
+#define SW_LUT_OFF_PREF_LIM_U   0x1CU
+#define SW_LUT_CTRL_ENABLE      (1U << 0)
+#define SW_LUT_CTRL_TYPE_USP    (1U << 1)
+#define SW_LUT_CTRL_DOMAIN(d)   (((uint32_t)(d) & 0xffU) << 8)
+#define SW_LUT_CTRL_DEV(dev)    (((uint32_t)(dev) & 0x1fU) << 16)
+#define SW_STATIONS_OFFSET      0x10000ULL
+#define SW_STATION_STRIDE       0x4000ULL
+#define SW_PORT_CFG_STRIDE      0x1000ULL
+#define EDU_VENDOR_DEVICE_ID \
+    ((PCI_DEVICE_ID_QEMU_EDU << 16) | PCI_VENDOR_ID_QEMU_EDU)
+
+static uint64_t sw_lut_entry_addr(uint32_t st, uint32_t pt, uint32_t off)
+{
+    uint32_t idx = st * 4U + pt;
+
+    return SW_MMIO_BASE + SW_LUT_ENTRY_BASE +
+           (uint64_t)idx * SW_LUT_ENTRY_STRIDE + off;
+}
+
+static uint64_t sw_station_cfg_addr(uint32_t st, uint32_t pt, uint32_t off)
+{
+    return SW_MMIO_BASE + SW_STATIONS_OFFSET +
+           (uint64_t)st * SW_STATION_STRIDE +
+           (uint64_t)pt * SW_PORT_CFG_STRIDE + off;
+}
+
+static void write_text_file(const char *path, const char *content)
+{
+    gboolean ok = g_file_set_contents(path, content, -1, NULL);
+
+    g_assert_true(ok);
+}
+
+static void test_switch_bus_and_lut_mmio(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("pcie-sw-mmio-XXXXXX", NULL);
+    g_autofree char *cfg_path = g_build_filename(tmpdir, "sw.json", NULL);
+    g_autofree char *cfg_max = g_build_filename(tmpdir, "sw_max.json", NULL);
+    QTestState *sw;
+    uint32_t val;
+    uint16_t exp_flags;
+
+    g_assert_nonnull(tmpdir);
+
+    write_text_file(
+        cfg_path,
+        "{\n"
+        "  \"num_stations\": 3,\n"
+        "  \"ports_per_station\": 4,\n"
+        "  \"ports\": [\n"
+        "    {\"station\": 0, \"port\": 0, \"enable\": true, \"domain\": 0,"
+        "     \"type\": \"usp\", \"dev_num\": 0},\n"
+        "    {\"station\": 0, \"port\": 1, \"enable\": true, \"domain\": 0,"
+        "     \"type\": \"dsp\", \"dev_num\": 3},\n"
+        "    {\"station\": 1, \"port\": 2, \"enable\": true, \"domain\": 2,"
+        "     \"type\": \"usp\", \"dev_num\": 0}\n"
+        "  ]\n"
+        "}\n");
+
+    sw = qtest_initf(
+        "-M q35 "
+        "-device pcie-switch,id=sw0,config=%s,mmio-base=0x%" PRIx64,
+        cfg_path, SW_MMIO_BASE);
+
+    /* Verify Lookup Table global registers via Switch CPU MMIO */
+    g_assert_cmphex(qtest_readl(sw, SW_MMIO_BASE + SW_LUT_REG_MAGIC),
+                    ==, SW_LUT_MAGIC);
+    g_assert_cmphex(qtest_readl(sw, SW_MMIO_BASE + SW_LUT_REG_VERSION),
+                    ==, SW_LUT_VERSION);
+    g_assert_cmpuint(qtest_readl(sw, SW_MMIO_BASE + SW_LUT_REG_NUM_ST), ==, 3);
+    g_assert_cmpuint(qtest_readl(sw, SW_MMIO_BASE + SW_LUT_REG_PORTS_ST),
+                     ==, 4);
+    g_assert_cmpuint(qtest_readl(sw, SW_MMIO_BASE + SW_LUT_REG_TOTAL_PORTS),
+                     ==, 12);
+
+    /* Verify initial per-port LUT CTRL values */
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 0, SW_LUT_OFF_CTRL)),
+                    ==, SW_LUT_CTRL_ENABLE | SW_LUT_CTRL_TYPE_USP |
+                        SW_LUT_CTRL_DOMAIN(0) | SW_LUT_CTRL_DEV(0));
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 1, SW_LUT_OFF_CTRL)),
+                    ==, SW_LUT_CTRL_ENABLE |
+                        SW_LUT_CTRL_DOMAIN(0) | SW_LUT_CTRL_DEV(3));
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(1, 2, SW_LUT_OFF_CTRL)),
+                    ==, SW_LUT_CTRL_ENABLE | SW_LUT_CTRL_TYPE_USP |
+                        SW_LUT_CTRL_DOMAIN(2) | SW_LUT_CTRL_DEV(0));
+    /* Unspecified ports default to disabled */
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(2, 3, SW_LUT_OFF_CTRL)),
+                    ==, 0);
+
+    /* Verify Switch CPU access to Station Port PCIe Config Space */
+    val = qtest_readl(sw, sw_station_cfg_addr(0, 0, PCI_VENDOR_ID));
+    g_assert_cmphex(val & 0xffff, ==, 0x1b36);
+    g_assert_cmphex(val >> 16, ==, 0x5357); /* USP DID */
+    exp_flags = qtest_readw(sw,
+                            sw_station_cfg_addr(0, 0, 0x70 + PCI_EXP_FLAGS));
+    g_assert_cmphex((exp_flags & PCI_EXP_FLAGS_TYPE) >> 4, ==,
+                    PCI_EXP_TYPE_UPSTREAM);
+    g_assert_cmphex(qtest_readl(sw, sw_station_cfg_addr(0, 0, 0x100)) & 0xffff,
+                    ==, PCI_EXT_CAP_ID_ERR);
+
+    val = qtest_readl(sw, sw_station_cfg_addr(0, 1, PCI_VENDOR_ID));
+    g_assert_cmphex(val & 0xffff, ==, 0x1b36);
+    g_assert_cmphex(val >> 16, ==, 0x5358); /* DSP DID */
+    exp_flags = qtest_readw(sw,
+                            sw_station_cfg_addr(0, 1, 0x70 + PCI_EXP_FLAGS));
+    g_assert_cmphex((exp_flags & PCI_EXP_FLAGS_TYPE) >> 4, ==,
+                    PCI_EXP_TYPE_DOWNSTREAM);
+
+    /* Dynamic Switch CPU write to LUT CTRL updates Port PCIe Cap & DID */
+    qtest_writel(sw, sw_lut_entry_addr(2, 3, SW_LUT_OFF_CTRL),
+                 SW_LUT_CTRL_ENABLE | SW_LUT_CTRL_TYPE_USP |
+                 SW_LUT_CTRL_DOMAIN(5) | SW_LUT_CTRL_DEV(0));
+    val = qtest_readl(sw, sw_station_cfg_addr(2, 3, PCI_VENDOR_ID));
+    g_assert_cmphex(val >> 16, ==, 0x5357);
+    exp_flags = qtest_readw(sw,
+                            sw_station_cfg_addr(2, 3, 0x70 + PCI_EXP_FLAGS));
+    g_assert_cmphex((exp_flags & PCI_EXP_FLAGS_TYPE) >> 4, ==,
+                    PCI_EXP_TYPE_UPSTREAM);
+
+    /* Writing Station config space mirrors bus & window registers into LUT */
+    qtest_writel(sw, sw_station_cfg_addr(0, 1, PCI_PRIMARY_BUS),
+                 0x00090402U); /* pri=2, sec=4, sub=9 */
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 1,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0x00090402U);
+    qtest_writel(sw, sw_station_cfg_addr(0, 1, PCI_MEMORY_BASE), 0xdfe0d000U);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 1,
+                                                      SW_LUT_OFF_MEM_WIN)),
+                    ==, 0xdfe0d000U);
+
+    qtest_quit(sw);
+
+    /* Verify maximum capacity: 20 stations x 4 ports = 80 ports */
+    write_text_file(
+        cfg_max,
+        "{\"num_stations\": 20, \"ports_per_station\": 4, \"ports\": []}\n");
+    sw = qtest_initf(
+        "-M q35 "
+        "-device pcie-switch,id=swmax,config=%s,mmio-base=0x%" PRIx64,
+        cfg_max, SW_MMIO_BASE);
+    g_assert_cmpuint(qtest_readl(sw, SW_MMIO_BASE + SW_LUT_REG_NUM_ST), ==, 20);
+    g_assert_cmpuint(qtest_readl(sw, SW_MMIO_BASE + SW_LUT_REG_TOTAL_PORTS),
+                     ==, 80);
+    val = qtest_readl(sw, sw_station_cfg_addr(19, 3, PCI_VENDOR_ID));
+    g_assert_cmphex(val & 0xffff, ==, 0x1b36);
+    g_assert_cmphex(val >> 16, ==, 0x5358);
+
+    qtest_quit(sw);
+    unlink(cfg_path);
+    unlink(cfg_max);
+    rmdir(tmpdir);
+}
+
+static void test_switch_lut_routing_and_enum(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("pcie-sw-lut-XXXXXX", NULL);
+    g_autofree char *cfg_path = g_build_filename(tmpdir, "sw.json", NULL);
+    g_autofree char *sock_path = g_build_filename(tmpdir, "usp0.sock", NULL);
+    QTestState *sw;
+    QTestState *host;
+    uint32_t id;
+    uint32_t bar_mask;
+    uint32_t pref_win;
+
+    g_assert_nonnull(tmpdir);
+
+    write_text_file(
+        cfg_path,
+        "{\n"
+        "  \"num_stations\": 2,\n"
+        "  \"ports_per_station\": 4,\n"
+        "  \"ports\": [\n"
+        "    {\"station\": 0, \"port\": 0, \"enable\": true,  \"domain\": 0,"
+        "     \"type\": \"usp\", \"dev_num\": 0},\n"
+        "    {\"station\": 0, \"port\": 1, \"enable\": true,  \"domain\": 0,"
+        "     \"type\": \"dsp\", \"dev_num\": 2},\n"
+        "    {\"station\": 0, \"port\": 2, \"enable\": true,  \"domain\": 0,"
+        "     \"type\": \"dsp\", \"dev_num\": 5},\n"
+        "    {\"station\": 0, \"port\": 3, \"enable\": false, \"domain\": 0,"
+        "     \"type\": \"dsp\", \"dev_num\": 3}\n"
+        "  ]\n"
+        "}\n");
+
+    sw = qtest_initf(
+        "-M q35 "
+        "-device pcie-switch,id=sw0,config=%s,mmio-base=0x%" PRIx64 " "
+        "-device edu,id=ep0,bus=sw0.s0.p1,addr=0x0 "
+        "-device pci-testdev,id=ep1,bus=sw0.s0.p2,addr=0x0 "
+        "-object pcie-remote-switch,id=swbr0,switch=sw0,station=0,port=0,"
+        "transport=unix,path=%s,server=on",
+        cfg_path, SW_MMIO_BASE, sock_path);
+    host = start_host_qemu(sock_path, true);
+    q35_enable_ecam(host);
+
+    /* Configure Host Root Port window [1..255] and probe Switch USP */
+    cfg_set_buses(host, 0, RP_SLOT, 0, 0, 1, 255);
+    id = qtest_readl(host, ecam_addr(1, 0, 0, PCI_VENDOR_ID));
+    g_assert_cmphex(id & 0xffff, ==, 0x1b36);
+    g_assert_cmphex(id >> 16, ==, 0x5357);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(1, 1, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+
+    /* Program USP bus numbers and base/limit windows via Host CfgWr */
+    cfg_set_buses(host, 1, 0, 0, 1, 2, 255);
+    qtest_writeb(host, ecam_addr(1, 0, 0, PCI_IO_BASE), 0x20);
+    qtest_writeb(host, ecam_addr(1, 0, 0, PCI_IO_LIMIT), 0x40);
+    qtest_writel(host, ecam_addr(1, 0, 0, PCI_MEMORY_BASE), 0xefe0e000U);
+    qtest_writel(host, ecam_addr(1, 0, 0, PCI_PREF_MEMORY_BASE), 0xffe0f000U);
+    qtest_writel(host, ecam_addr(1, 0, 0, PCI_PREF_BASE_UPPER32), 0x00000001U);
+    qtest_writel(host, ecam_addr(1, 0, 0, PCI_PREF_LIMIT_UPPER32), 0x00000002U);
+
+    /* Switch CPU inspects LUT via MMIO: USP bus & base/limit must be synced */
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 0,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0x00ff0201U);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 0, SW_LUT_OFF_IO_WIN))
+                    & 0xf0f0U, ==, 0x4020U);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 0,
+                                                      SW_LUT_OFF_MEM_WIN)),
+                    ==, 0xefe0e000U);
+    pref_win = qtest_readl(sw, sw_lut_entry_addr(0, 0, SW_LUT_OFF_PREF_WIN));
+    g_assert_cmphex(pref_win & 0xfff0fff0U, ==, 0xffe0f000U);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 0,
+                                                      SW_LUT_OFF_PREF_BASE_U)),
+                    ==, 0x00000001U);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 0,
+                                                      SW_LUT_OFF_PREF_LIM_U)),
+                    ==, 0x00000002U);
+
+    /* Bus 2 (USP secondary): only enabled same-domain DSP dev_nums hit */
+    id = qtest_readl(host, ecam_addr(2, 2, 0, PCI_VENDOR_ID));
+    g_assert_cmphex(id & 0xffff, ==, 0x1b36);
+    g_assert_cmphex(id >> 16, ==, 0x5358);
+
+    id = qtest_readl(host, ecam_addr(2, 5, 0, PCI_VENDOR_ID));
+    g_assert_cmphex(id & 0xffff, ==, 0x1b36);
+    g_assert_cmphex(id >> 16, ==, 0x5358);
+
+    /* Non-matching dev_num and disabled DSP (dev_num=3) must return UR */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 0, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 3, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 4, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+
+    /* Program DSPs -> buses 3 and 4, narrow USP window -> [2..4] */
+    cfg_set_buses(host, 2, 2, 0, 2, 3, 3);
+    qtest_writel(host, ecam_addr(2, 2, 0, PCI_MEMORY_BASE), 0xe1f0e000U);
+    cfg_set_buses(host, 2, 5, 0, 2, 4, 4);
+    cfg_set_buses(host, 1, 0, 0, 1, 2, 4);
+    cfg_set_buses(host, 0, RP_SLOT, 0, 0, 1, 4);
+
+    /* Verify LUT synced DSP bus numbers and mem window */
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 1,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0x00030302U);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 1,
+                                                      SW_LUT_OFF_MEM_WIN)),
+                    ==, 0xe1f0e000U);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 2,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0x00040402U);
+
+    /* Probe downstream endpoints behind DSPs */
+    id = qtest_readl(host, ecam_addr(3, 0, 0, PCI_VENDOR_ID));
+    g_assert_cmphex(id & 0xffff, ==, PCI_VENDOR_ID_QEMU_EDU);
+    g_assert_cmphex(id >> 16, ==, PCI_DEVICE_ID_QEMU_EDU);
+    qtest_writel(host, ecam_addr(3, 0, 0, PCI_BASE_ADDRESS_0), 0xffffffffU);
+    bar_mask = qtest_readl(host, ecam_addr(3, 0, 0, PCI_BASE_ADDRESS_0));
+    g_assert_cmphex(bar_mask, ==, 0xfff00000U);
+
+    id = qtest_readl(host, ecam_addr(4, 0, 0, PCI_VENDOR_ID));
+    g_assert_cmphex(id & 0xffff, ==, PCI_VENDOR_ID_REDHAT_TD);
+    g_assert_cmphex(id >> 16, ==, PCI_DEVICE_ID_REDHAT_TD);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(5, 0, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+
+    /* Dynamic Switch CPU LUT updates immediately change CFG routing */
+    /* 1) Disable s0.p1 -> both DSP (02:02.0) and its EP (03:00.0) return UR */
+    qtest_writel(sw, sw_lut_entry_addr(0, 1, SW_LUT_OFF_CTRL),
+                 SW_LUT_CTRL_DOMAIN(0) | SW_LUT_CTRL_DEV(2));
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 2, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(3, 0, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+
+    /* 2) Re-enable s0.p1 with new dev_num=7 -> old dev=2 UR, new dev=7 hits */
+    qtest_writel(sw, sw_lut_entry_addr(0, 1, SW_LUT_OFF_CTRL),
+                 SW_LUT_CTRL_ENABLE | SW_LUT_CTRL_DOMAIN(0) |
+                 SW_LUT_CTRL_DEV(7));
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 2, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 7, 0, PCI_VENDOR_ID)),
+                    ==, (0x5358U << 16) | 0x1b36U);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(3, 0, 0, PCI_VENDOR_ID)),
+                    ==, EDU_VENDOR_DEVICE_ID);
+
+    /* 3) Change ingress port s0.p0 from USP to DSP -> CFG rejected with UR */
+    qtest_writel(sw, sw_lut_entry_addr(0, 0, SW_LUT_OFF_CTRL),
+                 SW_LUT_CTRL_ENABLE | SW_LUT_CTRL_DOMAIN(0) |
+                 SW_LUT_CTRL_DEV(0));
+    g_assert_cmphex(qtest_readl(host, ecam_addr(1, 0, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 5, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+
+    qtest_quit(host);
+    qtest_quit(sw);
+    unlink(cfg_path);
+    rmdir(tmpdir);
+}
+
+static void test_switch_multi_usp_domains(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("pcie-sw-multi-XXXXXX", NULL);
+    g_autofree char *cfg_path = g_build_filename(tmpdir, "sw_multi.json", NULL);
+    g_autofree char *sock0 = g_build_filename(tmpdir, "usp0.sock", NULL);
+    g_autofree char *sock1 = g_build_filename(tmpdir, "usp1.sock", NULL);
+    QTestState *sw;
+    QTestState *host;
+    QTestState *host_b;
+    uint32_t id;
+
+    g_assert_nonnull(tmpdir);
+
+    /*
+     * Single Switch with 2 stations and 2 independent domains:
+     *   Domain 0: USP s0.p0 -> DSP s0.p1 (dev=1) -> edu
+     *   Domain 1: USP s1.p0 -> DSP s1.p1 (dev=1) -> pci-testdev
+     *                       -> DSP s1.p2 (dev=4) -> edu
+     * Notice both domains use DSP dev_num=1 independently.
+     */
+    write_text_file(
+        cfg_path,
+        "{\n"
+        "  \"num_stations\": 2,\n"
+        "  \"ports_per_station\": 4,\n"
+        "  \"ports\": [\n"
+        "    {\"station\": 0, \"port\": 0, \"enable\": true, \"domain\": 0,"
+        "     \"type\": \"usp\", \"dev_num\": 0},\n"
+        "    {\"station\": 0, \"port\": 1, \"enable\": true, \"domain\": 0,"
+        "     \"type\": \"dsp\", \"dev_num\": 1},\n"
+        "    {\"station\": 1, \"port\": 0, \"enable\": true, \"domain\": 1,"
+        "     \"type\": \"usp\", \"dev_num\": 0},\n"
+        "    {\"station\": 1, \"port\": 1, \"enable\": true, \"domain\": 1,"
+        "     \"type\": \"dsp\", \"dev_num\": 1},\n"
+        "    {\"station\": 1, \"port\": 2, \"enable\": true, \"domain\": 1,"
+        "     \"type\": \"dsp\", \"dev_num\": 4}\n"
+        "  ]\n"
+        "}\n");
+
+    sw = qtest_initf(
+        "-M q35 "
+        "-device pcie-switch,id=sw0,config=%s,mmio-base=0x%" PRIx64 " "
+        "-device edu,id=ep_d0,bus=sw0.s0.p1,addr=0x0 "
+        "-device pci-testdev,id=ep_d1a,bus=sw0.s1.p1,addr=0x0 "
+        "-device edu,id=ep_d1b,bus=sw0.s1.p2,addr=0x0 "
+        "-object pcie-remote-switch,id=swbr0,switch=sw0,station=0,port=0,"
+        "transport=unix,path=%s,server=on "
+        "-object pcie-remote-switch,id=swbr1,switch=sw0,station=1,port=0,"
+        "transport=unix,path=%s,server=on",
+        cfg_path, SW_MMIO_BASE, sock0, sock1);
+
+    /* Part A: Single Host QEMU connected to BOTH USPs via 2 Root Ports */
+    host = qtest_initf(
+        "-M q35 "
+        "-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off "
+        "-device pcie-root-port,id=rp0,bus=pcie.0,addr=0x4,chassis=1,slot=1 "
+        "-device pcie-remote-bridge,id=br0,bus=rp0,addr=0x0,"
+        "transport=unix,path=%s,server=off "
+        "-device pcie-root-port,id=rp1,bus=pcie.0,addr=0x5,chassis=1,slot=2 "
+        "-device pcie-remote-bridge,id=br1,bus=rp1,addr=0x0,"
+        "transport=unix,path=%s,server=off",
+        sock0, sock1);
+    q35_enable_ecam(host);
+
+    /* Enumerate Domain 0 on buses [1..3] via rp0 (slot 4) */
+    cfg_set_buses(host, 0, 4, 0, 0, 1, 3);
+    id = qtest_readl(host, ecam_addr(1, 0, 0, PCI_VENDOR_ID));
+    g_assert_cmphex(id, ==, (0x5357U << 16) | 0x1b36U);
+    cfg_set_buses(host, 1, 0, 0, 1, 2, 3);
+
+    /* Domain 0 sees dev=1 (s0.p1), must NOT see Domain 1's dev=4 (s1.p2) */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 1, 0, PCI_VENDOR_ID)),
+                    ==, (0x5358U << 16) | 0x1b36U);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 4, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+    cfg_set_buses(host, 2, 1, 0, 2, 3, 3);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(3, 0, 0, PCI_VENDOR_ID)),
+                    ==, EDU_VENDOR_DEVICE_ID);
+
+    /* Enumerate Domain 1 on buses [10..13] via rp1 (slot 5) */
+    cfg_set_buses(host, 0, 5, 0, 0, 10, 13);
+    id = qtest_readl(host, ecam_addr(10, 0, 0, PCI_VENDOR_ID));
+    g_assert_cmphex(id, ==, (0x5357U << 16) | 0x1b36U);
+    cfg_set_buses(host, 10, 0, 0, 10, 11, 13);
+
+    g_assert_cmphex(qtest_readl(host, ecam_addr(11, 1, 0, PCI_VENDOR_ID)),
+                    ==, (0x5358U << 16) | 0x1b36U);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(11, 4, 0, PCI_VENDOR_ID)),
+                    ==, (0x5358U << 16) | 0x1b36U);
+    cfg_set_buses(host, 11, 1, 0, 11, 12, 12);
+    cfg_set_buses(host, 11, 4, 0, 11, 13, 13);
+
+    g_assert_cmphex(qtest_readl(host, ecam_addr(12, 0, 0, PCI_VENDOR_ID)),
+                    ==, (PCI_DEVICE_ID_REDHAT_TD << 16) |
+                        PCI_VENDOR_ID_REDHAT_TD);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(13, 0, 0, PCI_VENDOR_ID)),
+                    ==, EDU_VENDOR_DEVICE_ID);
+
+    /* Verify Switch CPU LUT reflects BOTH domains simultaneously */
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 0,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0x00030201U);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(1, 0,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0x000d0b0aU);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(1, 1,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0x000c0c0bU);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(1, 2,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0x000d0d0bU);
+
+    qtest_quit(host);
+
+    /*
+     * Part B: Two independent Host QEMUs connecting to Domain 0 and Domain 1
+     * using IDENTICAL overlapping bus numbers [1..3] without conflict!
+     */
+    host = start_host_qemu(sock0, true);
+    host_b = start_host_qemu(sock1, true);
+    q35_enable_ecam(host);
+    q35_enable_ecam(host_b);
+
+    cfg_set_buses(host, 0, RP_SLOT, 0, 0, 1, 3);
+    cfg_set_buses(host, 1, 0, 0, 1, 2, 3);
+    cfg_set_buses(host, 2, 1, 0, 2, 3, 3);
+
+    cfg_set_buses(host_b, 0, RP_SLOT, 0, 0, 1, 4);
+    cfg_set_buses(host_b, 1, 0, 0, 1, 2, 4);
+    cfg_set_buses(host_b, 2, 1, 0, 2, 3, 3);
+    cfg_set_buses(host_b, 2, 4, 0, 2, 4, 4);
+
+    /* Host A bus 3 -> edu (Domain 0); Host B bus 3 -> pci-testdev (Domain 1) */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(3, 0, 0, PCI_VENDOR_ID)),
+                    ==, EDU_VENDOR_DEVICE_ID);
+    g_assert_cmphex(qtest_readl(host_b, ecam_addr(3, 0, 0, PCI_VENDOR_ID)),
+                    ==, (PCI_DEVICE_ID_REDHAT_TD << 16) |
+                        PCI_VENDOR_ID_REDHAT_TD);
+    g_assert_cmphex(qtest_readl(host_b, ecam_addr(4, 0, 0, PCI_VENDOR_ID)),
+                    ==, EDU_VENDOR_DEVICE_ID);
+
+    qtest_quit(host);
+    qtest_quit(host_b);
+    qtest_quit(sw);
+    unlink(cfg_path);
+    rmdir(tmpdir);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -440,6 +919,12 @@ int main(int argc, char **argv)
                    test_disconnect_and_reconnect);
     qtest_add_func("/pcie-remote-bridge/custom-switch-usp",
                    test_custom_switch_usp);
+    qtest_add_func("/pcie-remote-bridge/switch-bus-and-lut-mmio",
+                   test_switch_bus_and_lut_mmio);
+    qtest_add_func("/pcie-remote-bridge/switch-lut-routing-and-enum",
+                   test_switch_lut_routing_and_enum);
+    qtest_add_func("/pcie-remote-bridge/switch-multi-usp-domains",
+                   test_switch_multi_usp_domains);
 
     return g_test_run();
 }

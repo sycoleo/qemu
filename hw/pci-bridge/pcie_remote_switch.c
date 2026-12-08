@@ -32,6 +32,7 @@
 #include "hw/pci/pci_host.h"
 #include "hw/pci-bridge/pcie_remote_proto.h"
 #include "hw/pci-bridge/pcie_remote_transport.h"
+#include "hw/pci-bridge/pcie_switch.h"
 
 #define TYPE_PCIE_REMOTE_SWITCH "pcie-remote-switch"
 OBJECT_DECLARE_SIMPLE_TYPE(PcieRemoteSwitch, PCIE_REMOTE_SWITCH)
@@ -40,6 +41,9 @@ struct PcieRemoteSwitch {
     Object parent;
 
     char *usp_id;
+    char *switch_id;
+    uint32_t station;
+    uint32_t port;
     char *transport_type;
     char *path;
     bool server;
@@ -49,6 +53,7 @@ struct PcieRemoteSwitch {
     bool machine_done_registered;
 
     PCIDevice *usp;
+    PcieSwitchState *sw;
     DeviceListener dev_listener;
     bool dev_listener_registered;
 
@@ -140,6 +145,24 @@ static void pcie_remote_switch_handle_cfg(PcieRemoteSwitch *s,
     offset = le16_to_cpu(req.offset);
     req_limit = le16_to_cpu(req.limit);
 
+    if (s->sw) {
+        uint8_t status;
+
+        if (msg_type == PCIE_REMOTE_MSG_CFG_READ) {
+            status = pcie_switch_cfg_read(s->sw, s->station, s->port,
+                                          req.cfg_type, req.bus, req.devfn,
+                                          offset, req_limit, req.size, &val);
+            pcie_remote_switch_send_cpl(t, seq_id, status, val);
+        } else {
+            val = le32_to_cpu(req.data);
+            status = pcie_switch_cfg_write(s->sw, s->station, s->port,
+                                           req.cfg_type, req.bus, req.devfn,
+                                           offset, req_limit, val, req.size);
+            pcie_remote_switch_send_cpl(t, seq_id, status, 0);
+        }
+        return;
+    }
+
     target = pcie_remote_switch_route_cfg(s, req.cfg_type, req.bus, req.devfn);
     if (!target) {
         pcie_remote_switch_send_cpl(t, seq_id, PCIE_REMOTE_CPL_UR, ~0U);
@@ -211,6 +234,9 @@ static void pcie_remote_switch_dev_unrealize(DeviceListener *listener,
     if (s->usp && DEVICE(s->usp) == dev) {
         s->usp = NULL;
     }
+    if (s->sw && DEVICE(s->sw) == dev) {
+        s->sw = NULL;
+    }
 }
 
 static bool pcie_remote_switch_start(PcieRemoteSwitch *s, Error **errp)
@@ -218,15 +244,30 @@ static bool pcie_remote_switch_start(PcieRemoteSwitch *s, Error **errp)
     DeviceState *dev;
     PcieRemoteTransportConfig tcfg;
 
-    dev = qdev_find_recursive(sysbus_get_default(), s->usp_id);
-    if (!dev || !object_dynamic_cast(OBJECT(dev), TYPE_PCI_DEVICE)) {
-        error_setg(errp,
-                   "pcie-remote-switch: PCI device '%s' not found",
-                   s->usp_id);
-        return false;
+    if (s->switch_id && s->switch_id[0]) {
+        dev = qdev_find_recursive(sysbus_get_default(), s->switch_id);
+        if (!dev || !object_dynamic_cast(OBJECT(dev), TYPE_PCIE_SWITCH)) {
+            error_setg(errp,
+                       "pcie-remote-switch: pcie-switch device '%s' not found",
+                       s->switch_id);
+            return false;
+        }
+        s->sw = PCIE_SWITCH(dev);
+        if (!pcie_switch_validate_port(s->sw, s->station, s->port, errp)) {
+            s->sw = NULL;
+            return false;
+        }
+    } else {
+        dev = qdev_find_recursive(sysbus_get_default(), s->usp_id);
+        if (!dev || !object_dynamic_cast(OBJECT(dev), TYPE_PCI_DEVICE)) {
+            error_setg(errp,
+                       "pcie-remote-switch: PCI device '%s' not found",
+                       s->usp_id);
+            return false;
+        }
+        s->usp = PCI_DEVICE(dev);
     }
 
-    s->usp = PCI_DEVICE(dev);
     s->dev_listener.unrealize = pcie_remote_switch_dev_unrealize;
     device_listener_register(&s->dev_listener);
     s->dev_listener_registered = true;
@@ -270,9 +311,13 @@ static void pcie_remote_switch_machine_done(Notifier *notifier, void *data)
 static void pcie_remote_switch_complete(UserCreatable *uc, Error **errp)
 {
     PcieRemoteSwitch *s = PCIE_REMOTE_SWITCH(uc);
+    bool has_usp = s->usp_id && s->usp_id[0];
+    bool has_switch = s->switch_id && s->switch_id[0];
 
-    if (!s->usp_id || !s->usp_id[0]) {
-        error_setg(errp, "pcie-remote-switch: 'usp' property is required");
+    if (has_usp == has_switch) {
+        error_setg(errp,
+                   "pcie-remote-switch: specify exactly one of 'usp' or "
+                   "'switch'");
         return;
     }
     if (!s->path || !s->path[0]) {
@@ -301,6 +346,62 @@ static void pcie_remote_switch_set_usp(Object *obj, const char *val,
 
     g_free(s->usp_id);
     s->usp_id = g_strdup(val);
+}
+
+static char *pcie_remote_switch_get_switch(Object *obj, Error **errp)
+{
+    return g_strdup(PCIE_REMOTE_SWITCH(obj)->switch_id);
+}
+
+static void pcie_remote_switch_set_switch(Object *obj, const char *val,
+                                          Error **errp)
+{
+    PcieRemoteSwitch *s = PCIE_REMOTE_SWITCH(obj);
+
+    g_free(s->switch_id);
+    s->switch_id = g_strdup(val);
+}
+
+static void pcie_remote_switch_get_station(Object *obj, Visitor *v,
+                                           const char *name, void *opaque,
+                                           Error **errp)
+{
+    uint32_t val = PCIE_REMOTE_SWITCH(obj)->station;
+
+    visit_type_uint32(v, name, &val, errp);
+}
+
+static void pcie_remote_switch_set_station(Object *obj, Visitor *v,
+                                           const char *name, void *opaque,
+                                           Error **errp)
+{
+    PcieRemoteSwitch *s = PCIE_REMOTE_SWITCH(obj);
+    uint32_t val;
+
+    if (visit_type_uint32(v, name, &val, errp)) {
+        s->station = val;
+    }
+}
+
+static void pcie_remote_switch_get_port(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    uint32_t val = PCIE_REMOTE_SWITCH(obj)->port;
+
+    visit_type_uint32(v, name, &val, errp);
+}
+
+static void pcie_remote_switch_set_port(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    PcieRemoteSwitch *s = PCIE_REMOTE_SWITCH(obj);
+    uint32_t val;
+
+    if (visit_type_uint32(v, name, &val, errp)) {
+        s->port = val;
+    }
 }
 
 static char *pcie_remote_switch_get_transport(Object *obj, Error **errp)
@@ -386,6 +487,7 @@ static void pcie_remote_switch_finalize(Object *obj)
     pcie_remote_transport_destroy(s->transport);
     s->transport = NULL;
     g_free(s->usp_id);
+    g_free(s->switch_id);
     g_free(s->transport_type);
     g_free(s->path);
 }
@@ -399,6 +501,17 @@ static void pcie_remote_switch_class_init(ObjectClass *klass, void *data)
     object_class_property_add_str(klass, "usp",
                                   pcie_remote_switch_get_usp,
                                   pcie_remote_switch_set_usp);
+    object_class_property_add_str(klass, "switch",
+                                  pcie_remote_switch_get_switch,
+                                  pcie_remote_switch_set_switch);
+    object_class_property_add(klass, "station", "uint32",
+                              pcie_remote_switch_get_station,
+                              pcie_remote_switch_set_station,
+                              NULL, NULL);
+    object_class_property_add(klass, "port", "uint32",
+                              pcie_remote_switch_get_port,
+                              pcie_remote_switch_set_port,
+                              NULL, NULL);
     object_class_property_add_str(klass, "transport",
                                   pcie_remote_switch_get_transport,
                                   pcie_remote_switch_set_transport);

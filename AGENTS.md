@@ -36,7 +36,8 @@ Host QEMU (x86_64 q35 / aarch64 virt)            Switch QEMU (x86_64 / RISC-V So
 | Wire protocol | `include/hw/pci-bridge/pcie_remote_proto.h` | Little-endian fixed-size frames (`HELLO`, `CFG_READ`, `CFG_WRITE`, `CPL`; reserved: `RESET`, `MEM_READ`, `MEM_WRITE`, `MSI`) |
 | Transport abstraction | `include/hw/pci-bridge/pcie_remote_transport.h`, `hw/pci-bridge/pcie_remote_transport.c`, `hw/pci-bridge/pcie_remote_transport_unix.c` | Backend registry (`PcieRemoteTransportOps`) and Phase 1 Unix Domain Socket backend (`unix`) |
 | Host bridge device | `hw/pci-bridge/pcie_remote_bridge.c` | `pcie-remote-bridge` (`PCIDevice`) attached behind `pcie-root-port` |
-| Switch endpoint | `hw/pci-bridge/pcie_remote_switch.c`, `qapi/qom.json` | User-creatable QOM `-object pcie-remote-switch,usp=<id>,...` |
+| Switch endpoint | `hw/pci-bridge/pcie_remote_switch.c`, `qapi/qom.json` | User-creatable QOM `-object pcie-remote-switch,usp=<id>|switch=<id>,station=<S>,port=<P>,...` |
+| Switch hardware fabric | `include/hw/pci-bridge/pcie_switch.h`, `hw/pci-bridge/pcie_switch.c`, `hw/pci-bridge/pcie_switch_lut.c`, `hw/pci-bridge/pcie_switch_station.c`, `docs/specs/pcie-switch.md` | Multi-domain `pcie-switch` (`n<=20` stations × 4 ports), Lookup Table (`pcie-switch-lut`), internal `pcie-switch-bus` MMIO, LUT-driven CFG router |
 | Reference Switch USP | `hw/pci-bridge/pcie_switch_usp.c` | Configurable `pcie-switch-usp` device model (`1b36:5357`, 64 KiB CSR BAR0, AER) |
 | Build config | `hw/pci-bridge/Kconfig`, `hw/pci-bridge/meson.build` | `CONFIG_PCIE_REMOTE_BRIDGE` (depends on `PCI_EXPRESS`, no KVM dependency) |
 | Automated tests | `tests/qtest/pcie-remote-bridge-test.c`, `tests/qtest/meson.build` | Dual-process QTests for enumeration, BAR probing, SBR, disconnect/reconnect, custom USP |
