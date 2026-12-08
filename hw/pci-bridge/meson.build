@@ -13,6 +13,7 @@ pci_ss.add(when: 'CONFIG_PCIE_REMOTE_BRIDGE', if_true: files(
     'pcie_remote_transport_unix.c',
     'pcie_remote_bridge.c',
     'pcie_remote_switch.c',
+    'pcie_switch_usp.c',
 ))
 
 # Sun4u

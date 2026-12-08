@@ -359,6 +359,75 @@ static void test_disconnect_and_reconnect(void)
     rmdir(tmpdir);
 }
 
+static void test_custom_switch_usp(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("pcie-remote-usp-XXXXXX", NULL);
+    g_autofree char *sock_path = g_build_filename(tmpdir, "bridge.sock", NULL);
+    QTestState *sw;
+    QTestState *host;
+    uint32_t id;
+    uint32_t ext_cap;
+    uint32_t bar0_mask;
+    uint8_t exp_cap;
+    uint16_t exp_flags;
+    uint8_t hdr_type;
+
+    g_assert_nonnull(tmpdir);
+
+    sw = qtest_initf(
+        "-M q35 "
+        "-device pcie-switch-usp,id=usp0,bus=pcie.0,addr=0x4,"
+        "vendor-id=0x1b36,device-id=0x5357,bar0-size=65536 "
+        "-device xio3130-downstream,id=dsp0,bus=usp0,chassis=1,slot=0,addr=0x0 "
+        "-device edu,id=ep0,bus=dsp0,addr=0x0 "
+        "-object pcie-remote-switch,id=swbr0,usp=usp0,"
+        "transport=unix,path=%s,server=on",
+        sock_path);
+    host = start_host_qemu(sock_path, true);
+    q35_enable_ecam(host);
+
+    /* Configure Host Root Port window [1..255] and enumerate custom USP */
+    cfg_set_buses(host, 0, RP_SLOT, 0, 0, 1, 255);
+
+    id = qtest_readl(host, ecam_addr(1, 0, 0, PCI_VENDOR_ID));
+    g_assert_cmphex(id & 0xffff, ==, 0x1b36);
+    g_assert_cmphex(id >> 16, ==, 0x5357);
+
+    /* Verify Type 1 bridge header and PCIe Upstream Port capability */
+    hdr_type = qtest_readb(host, ecam_addr(1, 0, 0, PCI_HEADER_TYPE));
+    g_assert_cmphex(hdr_type & 0x7f, ==, PCI_HEADER_TYPE_BRIDGE);
+
+    exp_cap = find_pcie_cap(host, 1, 0, 0);
+    g_assert_cmpuint(exp_cap, !=, 0);
+    exp_flags = qtest_readw(host, ecam_addr(1, 0, 0, exp_cap + PCI_EXP_FLAGS));
+    g_assert_cmphex((exp_flags & PCI_EXP_FLAGS_TYPE) >> 4, ==,
+                    PCI_EXP_TYPE_UPSTREAM);
+
+    /* Verify AER Extended Cap at 0x100 */
+    ext_cap = qtest_readl(host, ecam_addr(1, 0, 0, 0x100));
+    g_assert_cmphex(ext_cap & 0xffff, ==, PCI_EXT_CAP_ID_ERR);
+
+    /* Verify 64 KiB CSR BAR0 probing on the custom USP */
+    qtest_writel(host, ecam_addr(1, 0, 0, PCI_BASE_ADDRESS_0), 0xffffffffU);
+    bar0_mask = qtest_readl(host, ecam_addr(1, 0, 0, PCI_BASE_ADDRESS_0));
+    g_assert_cmphex(bar0_mask, ==, 0xffff0000U);
+
+    /* Enumerate downstream DSP and EP behind the custom USP */
+    cfg_set_buses(host, 1, 0, 0, 1, 2, 255);
+    id = qtest_readl(host, ecam_addr(2, 0, 0, PCI_VENDOR_ID));
+    g_assert_cmphex(id & 0xffff, ==, PCI_VENDOR_ID_TI);
+    g_assert_cmphex(id >> 16, ==, PCI_DEVICE_ID_X3130_DSP);
+
+    cfg_set_buses(host, 2, 0, 0, 2, 3, 3);
+    id = qtest_readl(host, ecam_addr(3, 0, 0, PCI_VENDOR_ID));
+    g_assert_cmphex(id & 0xffff, ==, PCI_VENDOR_ID_QEMU_EDU);
+    g_assert_cmphex(id >> 16, ==, PCI_DEVICE_ID_QEMU_EDU);
+
+    qtest_quit(host);
+    qtest_quit(sw);
+    rmdir(tmpdir);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -369,6 +438,8 @@ int main(int argc, char **argv)
                    test_secondary_bus_reset);
     qtest_add_func("/pcie-remote-bridge/disconnect-and-reconnect",
                    test_disconnect_and_reconnect);
+    qtest_add_func("/pcie-remote-bridge/custom-switch-usp",
+                   test_custom_switch_usp);
 
     return g_test_run();
 }
