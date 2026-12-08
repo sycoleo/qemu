@@ -90,6 +90,12 @@ debugging tips, and RISC-V Switch porting verification, use the project skill:
 
 - [`.agents/skills/pcie-remote-bridge-test/SKILL.md`](.agents/skills/pcie-remote-bridge-test/SKILL.md)
 
+Fresh session / new VM one-command bootstrap:
+
+```bash
+.agents/skills/pcie-remote-bridge-test/scripts/setup_env.sh --build
+```
+
 Quick sanity check after changes:
 
 ```bash

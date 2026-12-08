@@ -8,9 +8,18 @@ description: Build, test, debug, and verify the cross-QEMU PCIe Remote Bridge co
 Use this skill to build and verify changes to the cross-QEMU PCIe bridge on branch
 `feat/pcie-bridge` (`stable-8.2` base).
 
-## 1. Build Setup (x86_64)
+## 1. Environment & Build Setup (x86_64)
 
-If `build/` is not yet configured:
+On a fresh VM or new session, run the idempotent one-command bootstrap script
+(installs minimal `apt` dependencies, configures `build/` for `x86_64-softmmu`,
+and extracts a minimal Ubuntu `vmlinuz` into `build/linux-test/vmlinuz`; pass
+`--build` to compile immediately):
+
+```bash
+.agents/skills/pcie-remote-bridge-test/scripts/setup_env.sh --build
+```
+
+Or configure manually if needed:
 
 ```bash
 ./configure --target-list=x86_64-softmmu --python=/usr/bin/python3 \
