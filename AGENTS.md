@@ -96,4 +96,5 @@ Quick sanity check after changes:
 ninja -C build qemu-system-x86_64 tests/qtest/pcie-remote-bridge-test
 meson test -C build qtest-x86_64/pcie-remote-bridge-test qtest-x86_64/device-introspect-test
 python3 .agents/skills/pcie-remote-bridge-test/scripts/verify_seabios_enum.py
+python3 .agents/skills/pcie-remote-bridge-test/scripts/verify_linux_lspci.py
 ```

@@ -94,7 +94,56 @@ After SeaBIOS prints `PCI: init bdf=01:00.0 id=1b36:5357`, run `info pci` in
 Terminal 1 to verify `my_usp` has `BUS 1`, `secondary bus 2`, `subordinate bus 3`,
 and `BAR0` assigned.
 
-## 4. Coding Style Check
+## 4. End-to-End Real Dual-QEMU Linux Guest `lspci` Test (Diskless)
+
+This test boots a real x86_64 Linux kernel in Host QEMU using `-kernel` + a tiny
+in-memory `initramfs.cpio.gz` (~5 MiB, **no disk image required**) and runs real
+`lspci -tv`, `lspci -nn`, and `lspci -vv` across the cross-QEMU bridge (~13s under
+TCG).
+
+### One-Time Host Prerequisites (Cached under gitignored `build/linux-test/`)
+
+1. Install minimal userspace tools for building the diskless `initramfs`:
+
+```bash
+sudo apt-get install -y busybox-static pciutils cpio
+```
+
+2. Fetch a minimal Ubuntu Linux kernel image (~15 MiB) without installing it
+   system-wide (extracts only `vmlinuz` into `build/linux-test/`):
+
+```bash
+mkdir -p build/linux-test
+(
+  cd build/linux-test
+  pkg=$(apt-cache depends linux-image-virtual | awk '/Depends: linux-image-/{print $2; exit}')
+  apt-get download "$pkg"
+  dpkg-deb -x "${pkg}"_*.deb extract
+  cp extract/boot/vmlinuz-* vmlinuz
+  chmod 644 vmlinuz
+  rm -rf extract "${pkg}"_*.deb
+)
+```
+
+### Run the Automated Linux `lspci` Verification
+
+The bundled script automatically builds/caches `build/linux-test/initramfs.cpio.gz`
+(packing static `busybox` + `pciutils` `lspci` + its `ldd` shared libraries +
+`pci.ids` + `/init`), spawns Switch QEMU (`pcie-switch-usp` -> 2x DSP -> `edu` +
+`pci-testdev`) and Host QEMU (Linux 6.8), and validates 11 assertions (including
+`Upstream Port`, 64 KiB BAR0, AER `[100 v2]`, 1 MiB `edu` BAR0, `pcieport` driver
+binding, and Switch QEMU `info pci`):
+
+```bash
+python3 .agents/skills/pcie-remote-bridge-test/scripts/verify_linux_lspci.py
+```
+
+Useful flags:
+- `--rebuild-initrd`: force regenerating `build/linux-test/initramfs.cpio.gz`
+- `--kernel /path/to/bzImage`: test with a custom kernel image
+- `--verbose`: print full Linux kernel serial console boot log
+
+## 5. Coding Style Check
 
 Always verify patches before committing:
 
@@ -110,7 +159,7 @@ Always verify patches before committing:
   tests/qtest/pcie-remote-bridge-test.c
 ```
 
-## 5. Known Gotchas & Debugging Tips
+## 6. Known Gotchas & Debugging Tips
 
 - **Q35 ACPI vs Native PCIe Hotplug**: Default `-M q35` enables
   `ICH9-LPC.acpi-pci-hotplug-with-bridge-support=on`, which overrides `rp0`'s
@@ -121,8 +170,13 @@ Always verify patches before committing:
   `PcieRemoteSwitchProperties` in `qapi/qom.json` as well as `pcie_remote_switch.c`.
 - **Stale Unix sockets**: `pcie-remote-switch` (`server=on`) automatically
   `unlink()`s the socket path before bind and on clean shutdown.
+- **Linux Guest MMIO in Phase 1**: Endpoints without a built-in Linux driver
+  (`edu`, `pci-testdev`) are ideal for Phase 1 enumeration tests because Linux
+  enumerates their config space & BARs without issuing MMIO reads/writes;
+  `pcieport` binds cleanly to `rp0`, `pcie-switch-usp`, and `xio3130-downstream`
+  using ECAM config space only.
 
-## 6. RISC-V Switch SoC Porting Checklist
+## 7. RISC-V Switch SoC Porting Checklist
 
 When connecting an x86_64 Host QEMU to a RISC-V Switch QEMU:
 
