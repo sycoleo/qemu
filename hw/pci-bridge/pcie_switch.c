@@ -363,15 +363,17 @@ typedef struct PcieSwitchCfgTarget {
     PCIBus *remote_bus;
 } PcieSwitchCfgTarget;
 
-static bool pcie_switch_route_cfg(PcieSwitchState *sw,
-                                  uint32_t in_station, uint32_t in_port,
-                                  uint8_t cfg_type, uint8_t bus, uint8_t devfn,
-                                  PcieSwitchCfgTarget *out)
+static uint8_t pcie_switch_route_cfg(PcieSwitchState *sw,
+                                     uint32_t in_station, uint32_t in_port,
+                                     uint8_t cfg_type, uint8_t bus,
+                                     uint8_t devfn,
+                                     PcieSwitchCfgTarget *out)
 {
     const PcieSwitchLutEntry *usp_entry;
     PcieSwitchPortState *usp_port;
     PCIDevice *usp_dev;
     uint8_t domain;
+    bool domain_dsp_crs;
     uint32_t total_ports;
     uint32_t i;
 
@@ -379,53 +381,60 @@ static bool pcie_switch_route_cfg(PcieSwitchState *sw,
 
     if (!sw || !sw->lut || in_station >= sw->num_stations ||
         in_port >= PCIE_SWITCH_PORTS_PER_STATION) {
-        return false;
+        return PCIE_REMOTE_CPL_UR;
     }
 
     usp_entry = pcie_switch_lut_get_entry(sw->lut, in_station, in_port);
     if (!usp_entry || !usp_entry->enable ||
         usp_entry->type != PCIE_SWITCH_PORT_USP) {
-        return false;
+        return PCIE_REMOTE_CPL_UR;
     }
 
     usp_port = pcie_switch_get_port(sw, in_station, in_port);
     if (!usp_port) {
-        return false;
+        return PCIE_REMOTE_CPL_UR;
     }
+
+    /* Port-level CRS gate on ingress USP blocks all CFG arriving on it */
+    if (usp_port->crs_enable) {
+        return PCIE_REMOTE_CPL_CRS;
+    }
+
     usp_dev = PCI_DEVICE(usp_port);
     domain = usp_entry->domain;
 
     if (cfg_type == PCIE_REMOTE_CFG_TYPE0) {
         if (PCI_SLOT(devfn) != usp_entry->dev_num || PCI_FUNC(devfn) != 0) {
-            return false;
+            return PCIE_REMOTE_CPL_UR;
         }
         out->dev = usp_dev;
-        return true;
+        return PCIE_REMOTE_CPL_SC;
     }
 
     if (cfg_type != PCIE_REMOTE_CFG_TYPE1) {
-        return false;
+        return PCIE_REMOTE_CPL_UR;
     }
 
     /* Block downstream CFG while USP Secondary Bus Reset is active */
     if (pci_get_word(usp_dev->config + PCI_BRIDGE_CONTROL) &
         PCI_BRIDGE_CTL_BUS_RESET) {
-        return false;
+        return PCIE_REMOTE_CPL_UR;
     }
 
     if (usp_entry->secondary_bus == 0 ||
         usp_entry->secondary_bus > usp_entry->subordinate_bus ||
         bus < usp_entry->secondary_bus ||
         bus > usp_entry->subordinate_bus) {
-        return false;
+        return PCIE_REMOTE_CPL_UR;
     }
 
+    domain_dsp_crs = pcie_switch_lut_domain_crs_enabled(sw->lut, domain);
     total_ports = sw->lut->total_ports;
 
     /* Switch internal virtual bus: match enabled same-domain DSP by dev_num */
     if (bus == usp_entry->secondary_bus) {
         if (PCI_FUNC(devfn) != 0) {
-            return false;
+            return PCIE_REMOTE_CPL_UR;
         }
         for (i = 0; i < total_ports; i++) {
             const PcieSwitchLutEntry *e = &sw->lut->entries[i];
@@ -439,13 +448,16 @@ static bool pcie_switch_route_cfg(PcieSwitchState *sw,
                     i / PCIE_SWITCH_PORTS_PER_STATION,
                     i % PCIE_SWITCH_PORTS_PER_STATION);
                 if (!dsp) {
-                    return false;
+                    return PCIE_REMOTE_CPL_UR;
+                }
+                if (domain_dsp_crs || dsp->crs_enable) {
+                    return PCIE_REMOTE_CPL_CRS;
                 }
                 out->dev = PCI_DEVICE(dsp);
-                return true;
+                return PCIE_REMOTE_CPL_SC;
             }
         }
-        return false;
+        return PCIE_REMOTE_CPL_UR;
     }
 
     /* Bus > USP secondary_bus: find matching same-domain DSP window */
@@ -470,35 +482,39 @@ static bool pcie_switch_route_cfg(PcieSwitchState *sw,
         PCIBus *remote_bus;
 
         if (!dsp) {
-            return false;
+            return PCIE_REMOTE_CPL_UR;
         }
         dsp_dev = PCI_DEVICE(dsp);
 
         if (pci_get_word(dsp_dev->config + PCI_BRIDGE_CONTROL) &
             PCI_BRIDGE_CTL_BUS_RESET) {
-            return false;
+            return PCIE_REMOTE_CPL_UR;
+        }
+
+        if (domain_dsp_crs || dsp->crs_enable) {
+            return PCIE_REMOTE_CPL_CRS;
         }
 
         dsp_sec_bus = pci_bridge_get_sec_bus(PCI_BRIDGE(dsp_dev));
         remote_bus = pci_find_remote_cfg_bus(dsp_sec_bus, bus);
         if (remote_bus) {
             out->remote_bus = remote_bus;
-            return true;
+            return PCIE_REMOTE_CPL_SC;
         }
 
         if (bus == e->secondary_bus) {
             if (PCI_SLOT(devfn) != 0 && !pcie_cap_is_arifwd_enabled(dsp_dev)) {
-                return false;
+                return PCIE_REMOTE_CPL_UR;
             }
             out->dev = dsp_sec_bus->devices[devfn];
-            return out->dev != NULL;
+            return out->dev ? PCIE_REMOTE_CPL_SC : PCIE_REMOTE_CPL_UR;
         }
 
         out->dev = pci_find_device(dsp_sec_bus, bus, devfn);
-        return out->dev != NULL;
+        return out->dev ? PCIE_REMOTE_CPL_SC : PCIE_REMOTE_CPL_UR;
     }
 
-    return false;
+    return PCIE_REMOTE_CPL_UR;
 }
 
 uint8_t pcie_switch_cfg_read(PcieSwitchState *sw,
@@ -509,12 +525,14 @@ uint8_t pcie_switch_cfg_read(PcieSwitchState *sw,
 {
     PcieSwitchCfgTarget target;
     uint32_t eff_limit;
+    uint8_t status;
 
     *val_out = ~0U;
 
-    if (!pcie_switch_route_cfg(sw, in_station, in_port, cfg_type, bus, devfn,
-                               &target)) {
-        return PCIE_REMOTE_CPL_UR;
+    status = pcie_switch_route_cfg(sw, in_station, in_port, cfg_type, bus,
+                                   devfn, &target);
+    if (status != PCIE_REMOTE_CPL_SC) {
+        return status;
     }
 
     if (target.remote_bus) {
@@ -542,10 +560,12 @@ uint8_t pcie_switch_cfg_write(PcieSwitchState *sw,
 {
     PcieSwitchCfgTarget target;
     uint32_t eff_limit;
+    uint8_t status;
 
-    if (!pcie_switch_route_cfg(sw, in_station, in_port, cfg_type, bus, devfn,
-                               &target)) {
-        return PCIE_REMOTE_CPL_UR;
+    status = pcie_switch_route_cfg(sw, in_station, in_port, cfg_type, bus,
+                                   devfn, &target);
+    if (status != PCIE_REMOTE_CPL_SC) {
+        return status;
     }
 
     if (target.remote_bus) {

@@ -231,10 +231,16 @@ static void pcie_switch_port_reset(DeviceState *qdev)
     pcie_cap_lnkctl_reset(d);
     pcie_cap_arifwd_reset(d);
 
-    /* Hot Reset does NOT reset the Lookup Table (cleared via LUT CSRs) */
-    if (!s->in_hot_reset && s->sw && s->sw->lut) {
-        pcie_switch_lut_sync_from_port(s->sw->lut, s->station_id,
-                                       s->port_id, d);
+    /*
+     * Hot Reset preserves LUT state and Switch-firmware-controlled port CRS
+     * enable; cold reset clears both.
+     */
+    if (!s->in_hot_reset) {
+        s->crs_enable = false;
+        if (s->sw && s->sw->lut) {
+            pcie_switch_lut_sync_from_port(s->sw->lut, s->station_id,
+                                           s->port_id, d);
+        }
     }
 }
 
@@ -297,6 +303,12 @@ static void pcie_switch_port_realize(PCIDevice *d, Error **errp)
     /* Expose PCIe LNKCTL2 Target Link Speed (RWS sticky) for Hot Reset tests */
     pci_word_test_and_set_mask(d->wmask + d->exp.exp_cap + PCI_EXP_LNKCTL2,
                                PCI_EXP_LNKCTL2_TLS);
+
+    /*
+     * Keep PORT_CRS_CTRL (0x200..0x203) read-only zero in Host PCIe CFG space;
+     * Switch CPU accesses it exclusively through Station MMIO.
+     */
+    pci_set_long(d->wmask + PCIE_SWITCH_PORT_REG_CRS_CTRL, 0);
 
     rc = pcie_aer_init(d, PCI_ERR_VER, PCIE_SWITCH_PORT_AER_OFFSET,
                        PCI_ERR_SIZEOF, errp);
@@ -375,6 +387,7 @@ static uint64_t pcie_switch_station_read(void *opaque, hwaddr addr,
     uint32_t port_idx = (uint32_t)(addr / PCIE_SWITCH_PORT_CFG_SIZE);
     uint32_t cfg_off = (uint32_t)(addr % PCIE_SWITCH_PORT_CFG_SIZE);
     PcieSwitchPortState *port;
+    uint64_t val;
 
     if (port_idx >= PCIE_SWITCH_PORTS_PER_STATION) {
         return ~0ULL;
@@ -385,8 +398,20 @@ static uint64_t pcie_switch_station_read(void *opaque, hwaddr addr,
         return ~0ULL;
     }
 
-    return pci_host_config_read_common(PCI_DEVICE(port), cfg_off,
-                                       PCIE_CONFIG_SPACE_SIZE, size);
+    val = pci_host_config_read_common(PCI_DEVICE(port), cfg_off,
+                                      PCIE_CONFIG_SPACE_SIZE, size);
+
+    /* Overlay Switch-CPU-private PORT_CRS_CTRL at 0x200 (bit 0 = CRS_EN) */
+    if (cfg_off <= PCIE_SWITCH_PORT_REG_CRS_CTRL &&
+        cfg_off + size > PCIE_SWITCH_PORT_REG_CRS_CTRL) {
+        unsigned shift = (PCIE_SWITCH_PORT_REG_CRS_CTRL - cfg_off) * 8;
+        val &= ~(0xffULL << shift);
+        if (port->crs_enable) {
+            val |= (uint64_t)PCIE_SWITCH_PORT_CRS_EN << shift;
+        }
+    }
+
+    return val;
 }
 
 static void pcie_switch_station_write(void *opaque, hwaddr addr,
@@ -403,6 +428,17 @@ static void pcie_switch_station_write(void *opaque, hwaddr addr,
 
     port = s->ports[port_idx];
     if (!port) {
+        return;
+    }
+
+    /* Switch-CPU-private PORT_CRS_CTRL at 0x200..0x203 (not in Host CFG) */
+    if (ranges_overlap(cfg_off, size, PCIE_SWITCH_PORT_REG_CRS_CTRL, 4)) {
+        if (cfg_off <= PCIE_SWITCH_PORT_REG_CRS_CTRL &&
+            cfg_off + size > PCIE_SWITCH_PORT_REG_CRS_CTRL) {
+            unsigned shift = (PCIE_SWITCH_PORT_REG_CRS_CTRL - cfg_off) * 8;
+            uint8_t byte0 = (uint8_t)((val >> shift) & 0xffU);
+            port->crs_enable = !!(byte0 & PCIE_SWITCH_PORT_CRS_EN);
+        }
         return;
     }
 

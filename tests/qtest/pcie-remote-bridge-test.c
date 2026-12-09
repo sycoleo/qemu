@@ -446,6 +446,9 @@ static void test_custom_switch_usp(void)
 #define SW_LUT_CLR_ALL_TRIG     (1U << 0)
 #define SW_LUT_CLR_CTRL         (1U << 8)
 #define SW_LUT_CLR_DSP_ONLY     (1U << 9)
+#define SW_LUT_DOMAIN_BASE      0x0400U
+#define SW_LUT_DOMAIN_STRIDE    0x0004U
+#define SW_LUT_DOMAIN_CRS_EN    (1U << 0)
 #define SW_LUT_ENTRY_BASE       0x1000U
 #define SW_LUT_ENTRY_STRIDE     0x0040U
 #define SW_LUT_OFF_CTRL         0x00U
@@ -463,8 +466,16 @@ static void test_custom_switch_usp(void)
 #define SW_STATIONS_OFFSET      0x10000ULL
 #define SW_STATION_STRIDE       0x4000ULL
 #define SW_PORT_CFG_STRIDE      0x1000ULL
+#define SW_PORT_REG_CRS_CTRL    0x0200U
+#define SW_PORT_CRS_EN          (1U << 0)
 #define EDU_VENDOR_DEVICE_ID \
     ((PCI_DEVICE_ID_QEMU_EDU << 16) | PCI_VENDOR_ID_QEMU_EDU)
+
+static uint64_t sw_lut_domain_ctrl_addr(uint8_t domain)
+{
+    return SW_MMIO_BASE + SW_LUT_DOMAIN_BASE +
+           (uint64_t)domain * SW_LUT_DOMAIN_STRIDE;
+}
 
 static uint64_t sw_lut_entry_addr(uint32_t st, uint32_t pt, uint32_t off)
 {
@@ -1387,6 +1398,272 @@ static void test_switch_hot_reset_and_lut_clear(void)
     rmdir(tmpdir);
 }
 
+typedef struct DelayedSwWrite {
+    QTestState *sw;
+    uint64_t addr;
+    uint32_t val;
+    unsigned delay_ms;
+} DelayedSwWrite;
+
+static gpointer delayed_sw_writel_thread(gpointer data)
+{
+    DelayedSwWrite *d = data;
+
+    g_usleep((gulong)d->delay_ms * 1000UL);
+    qtest_writel(d->sw, d->addr, d->val);
+    return NULL;
+}
+
+static void test_crs_handling(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("pcie-crs-XXXXXX", NULL);
+    g_autofree char *cfg_path = g_build_filename(tmpdir, "sw.json", NULL);
+    g_autofree char *sock0 = g_build_filename(tmpdir, "usp0.sock", NULL);
+    g_autofree char *sock1 = g_build_filename(tmpdir, "usp1.sock", NULL);
+    g_autofree char *host_log = g_build_filename(tmpdir, "host.log", NULL);
+    g_autofree char *host_txt = NULL;
+    QTestState *sw;
+    QTestState *host;
+    uint8_t rp0_exp;
+    uint16_t rtcap;
+    uint16_t rtctl;
+    uint16_t bctl;
+    uint32_t v;
+    DelayedSwWrite dsw;
+    GThread *th;
+
+    g_assert_nonnull(tmpdir);
+
+    write_text_file(
+        cfg_path,
+        "{\n"
+        "  \"num_stations\": 2,\n"
+        "  \"ports_per_station\": 4,\n"
+        "  \"ports\": [\n"
+        "    {\"station\": 0, \"port\": 0, \"enable\": true, \"domain\": 0,\n"
+        "     \"type\": \"usp\", \"dev_num\": 0},\n"
+        "    {\"station\": 0, \"port\": 1, \"enable\": true, \"domain\": 0,\n"
+        "     \"type\": \"dsp\", \"dev_num\": 1},\n"
+        "    {\"station\": 0, \"port\": 2, \"enable\": true, \"domain\": 0,\n"
+        "     \"type\": \"dsp\", \"dev_num\": 2},\n"
+        "    {\"station\": 1, \"port\": 0, \"enable\": true, \"domain\": 1,\n"
+        "     \"type\": \"usp\", \"dev_num\": 0},\n"
+        "    {\"station\": 1, \"port\": 1, \"enable\": true, \"domain\": 1,\n"
+        "     \"type\": \"dsp\", \"dev_num\": 1}\n"
+        "  ]\n"
+        "}\n");
+
+    sw = qtest_initf(
+        "-M q35 "
+        "-device pcie-switch,id=sw0,config=%s,mmio-base=0x%" PRIx64 " "
+        "-device edu,id=ep0,bus=sw0.s0.p1,addr=0x0 "
+        "-device pci-testdev,id=ep1,bus=sw0.s0.p2,addr=0x0 "
+        "-device edu,id=ep_d1,bus=sw0.s1.p1,addr=0x0 "
+        "-object pcie-remote-switch,id=swbr0,switch=sw0,station=0,port=0,"
+        "transport=unix,path=%s,server=on "
+        "-object pcie-remote-switch,id=swbr1,switch=sw0,station=1,port=0,"
+        "transport=unix,path=%s,server=on",
+        cfg_path, SW_MMIO_BASE, sock0, sock1);
+
+    host = qtest_initf(
+        "-M q35 "
+        "-device pcie-root-port,id=rp0,bus=pcie.0,addr=0x4,chassis=1,slot=1 "
+        "-device pcie-remote-bridge,id=br0,bus=rp0,addr=0x0,"
+        "transport=unix,path=%s,server=off,"
+        "crs-retry-interval-ms=5,crs-max-retries=20,"
+        "log-file=%s,log-format=text "
+        "-device pcie-root-port,id=rp1,bus=pcie.0,addr=0x5,chassis=1,slot=2 "
+        "-device pcie-remote-bridge,id=br1,bus=rp1,addr=0x0,"
+        "transport=unix,path=%s,server=off,"
+        "crs-retry-interval-ms=5,crs-max-retries=20",
+        sock0, host_log, sock1);
+    q35_enable_ecam(host);
+
+    /* Enumerate Domain 0 [1..4] and Domain 1 [10..12] */
+    cfg_set_buses(host, 0, 4, 0, 0, 1, 4);
+    cfg_set_buses(host, 1, 0, 0, 1, 2, 4);
+    cfg_set_buses(host, 2, 1, 0, 2, 3, 3);
+    cfg_set_buses(host, 2, 2, 0, 2, 4, 4);
+
+    cfg_set_buses(host, 0, 5, 0, 0, 10, 12);
+    cfg_set_buses(host, 10, 0, 0, 10, 11, 12);
+    cfg_set_buses(host, 11, 1, 0, 11, 12, 12);
+
+    /* 1. Verify parent RP advertises CRSVIS and allows writing CRSSVE */
+    rp0_exp = find_pcie_cap(host, 0, 4, 0);
+    rtcap = qtest_readw(host, ecam_addr(0, 4, 0, rp0_exp + PCI_EXP_RTCAP));
+    g_assert_true(rtcap & PCI_EXP_RTCAP_CRSVIS);
+    rtctl = qtest_readw(host, ecam_addr(0, 4, 0, rp0_exp + PCI_EXP_RTCTL));
+    g_assert_false(rtctl & PCI_EXP_RTCTL_CRSSVE);
+
+    /* Enable CRS Software Visibility on rp0 */
+    qtest_writew(host, ecam_addr(0, 4, 0, rp0_exp + PCI_EXP_RTCTL),
+                 rtctl | PCI_EXP_RTCTL_CRSSVE);
+    g_assert_true(qtest_readw(host, ecam_addr(0, 4, 0,
+                                              rp0_exp + PCI_EXP_RTCTL)) &
+                  PCI_EXP_RTCTL_CRSSVE);
+
+    /* 2. Switch Port CRS_EN on USP0 (s0.p0): blocks all CFG arriving on USP0 */
+    qtest_writel(sw, sw_station_cfg_addr(0, 0, SW_PORT_REG_CRS_CTRL),
+                 SW_PORT_CRS_EN);
+    g_assert_cmphex(qtest_readl(sw, sw_station_cfg_addr(0, 0,
+                                                        SW_PORT_REG_CRS_CTRL)),
+                    ==, SW_PORT_CRS_EN);
+    /* 16-bit and 32-bit VID reads return CRS SV values immediately */
+    g_assert_cmphex(qtest_readw(host, ecam_addr(1, 0, 0, PCI_VENDOR_ID)),
+                    ==, 0x0001U);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(1, 0, 0, PCI_VENDOR_ID)),
+                    ==, 0xffff0001U);
+    /* Type 1 through USP0 also returns CRS */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 1, 0, PCI_VENDOR_ID)),
+                    ==, 0xffff0001U);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(3, 0, 0, PCI_VENDOR_ID)),
+                    ==, 0xffff0001U);
+    /* Domain 1 unaffected */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(10, 0, 0, PCI_VENDOR_ID)),
+                    ==, 0x53571b36U);
+
+    /* Clear USP0 CRS_EN; verify Host CFG cannot see or write 0x200 */
+    qtest_writel(sw, sw_station_cfg_addr(0, 0, SW_PORT_REG_CRS_CTRL), 0);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(1, 0, 0, PCI_VENDOR_ID)),
+                    ==, 0x53571b36U);
+    qtest_writel(host, ecam_addr(1, 0, 0, SW_PORT_REG_CRS_CTRL), 1);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(1, 0, 0, SW_PORT_REG_CRS_CTRL)),
+                    ==, 0);
+    g_assert_cmphex(qtest_readl(sw, sw_station_cfg_addr(0, 0,
+                                                        SW_PORT_REG_CRS_CTRL)),
+                    ==, 0);
+
+    /* 3. Switch Port CRS_EN on DSP0 (s0.p1): blocks DSP0 and ep0 only */
+    qtest_writel(sw, sw_station_cfg_addr(0, 1, SW_PORT_REG_CRS_CTRL),
+                 SW_PORT_CRS_EN);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(1, 0, 0, PCI_VENDOR_ID)),
+                    ==, 0x53571b36U);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 1, 0, PCI_VENDOR_ID)),
+                    ==, 0xffff0001U);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(3, 0, 0, PCI_VENDOR_ID)),
+                    ==, 0xffff0001U);
+    /* Sibling DSP1 & ep1 unaffected */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 2, 0, PCI_VENDOR_ID)),
+                    ==, 0x53581b36U);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(4, 0, 0, PCI_VENDOR_ID)),
+                    ==, (PCI_DEVICE_ID_REDHAT_TD << 16) |
+                        PCI_VENDOR_ID_REDHAT_TD);
+    qtest_writel(sw, sw_station_cfg_addr(0, 1, SW_PORT_REG_CRS_CTRL), 0);
+
+    /*
+     * 4. LUT per-domain DOMAIN_CTRL[0].DSP_CRS_EN (Granularity I):
+     *    - USP0 -> SC
+     *    - Enabled DSP0/DSP1 + ep0/ep1 -> CRS
+     *    - Empty slot on usp.sec (02:05.0) -> UR (0xffffffff, NOT CRS)
+     *    - Domain 1 DSP/EP -> SC
+     */
+    qtest_writel(sw, sw_lut_domain_ctrl_addr(0), 0xffffffffU);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_domain_ctrl_addr(0)),
+                    ==, SW_LUT_DOMAIN_CRS_EN);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(1, 0, 0, PCI_VENDOR_ID)),
+                    ==, 0x53571b36U);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 1, 0, PCI_VENDOR_ID)),
+                    ==, 0xffff0001U);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 2, 0, PCI_VENDOR_ID)),
+                    ==, 0xffff0001U);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(3, 0, 0, PCI_VENDOR_ID)),
+                    ==, 0xffff0001U);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(4, 0, 0, PCI_VENDOR_ID)),
+                    ==, 0xffff0001U);
+    /* Empty slot on USP0 secondary bus must still return UR */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 5, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+    /* Domain 1 completely unaffected */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(11, 1, 0, PCI_VENDOR_ID)),
+                    ==, 0x53581b36U);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(12, 0, 0, PCI_VENDOR_ID)),
+                    ==, EDU_VENDOR_DEVICE_ID);
+
+    /*
+     * 5a. Bridge retry when RP CRSSVE=0: retries until exhausted -> 0xffffffff
+     */
+    qtest_writew(host, ecam_addr(0, 4, 0, rp0_exp + PCI_EXP_RTCTL), rtctl);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 1, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+
+    /*
+     * 5b. Bridge retry when RP CRSSVE=0 succeeds once Switch clears CRS
+     */
+    dsw = (DelayedSwWrite) {
+        .sw = sw,
+        .addr = sw_lut_domain_ctrl_addr(0),
+        .val = 0,
+        .delay_ms = 25,
+    };
+    th = g_thread_new("clear-domain-crs", delayed_sw_writel_thread, &dsw);
+    v = qtest_readl(host, ecam_addr(2, 1, 0, PCI_VENDOR_ID));
+    g_thread_join(th);
+    g_assert_cmphex(v, ==, 0x53581b36U);
+
+    /*
+     * 5c. Even with RP CRSSVE=1, Config Write and non-VID Config Read must
+     *     retry in Bridge (never synthesize 0x0001) and succeed once cleared.
+     */
+    qtest_writew(host, ecam_addr(0, 4, 0, rp0_exp + PCI_EXP_RTCTL),
+                 rtctl | PCI_EXP_RTCTL_CRSSVE);
+    qtest_writel(sw, sw_station_cfg_addr(0, 1, SW_PORT_REG_CRS_CTRL),
+                 SW_PORT_CRS_EN);
+    dsw = (DelayedSwWrite) {
+        .sw = sw,
+        .addr = sw_station_cfg_addr(0, 1, SW_PORT_REG_CRS_CTRL),
+        .val = 0,
+        .delay_ms = 25,
+    };
+    th = g_thread_new("clear-port-crs-wr", delayed_sw_writel_thread, &dsw);
+    qtest_writew(host, ecam_addr(2, 1, 0, PCI_COMMAND),
+                 PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    g_thread_join(th);
+    g_assert_cmphex(qtest_readw(host, ecam_addr(2, 1, 0, PCI_COMMAND)),
+                    ==, PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+
+    /* Non-VID read (PCI_COMMAND) with CRSSVE=1 also retries and succeeds */
+    qtest_writel(sw, sw_station_cfg_addr(0, 1, SW_PORT_REG_CRS_CTRL),
+                 SW_PORT_CRS_EN);
+    dsw.delay_ms = 25;
+    th = g_thread_new("clear-port-crs-rd", delayed_sw_writel_thread, &dsw);
+    v = qtest_readw(host, ecam_addr(2, 1, 0, PCI_COMMAND));
+    g_thread_join(th);
+    g_assert_cmphex(v, ==, PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+
+    /*
+     * 6. Hot Reset does NOT clear Port CRS_EN or LUT DOMAIN_CTRL (FW-managed)
+     */
+    qtest_writel(sw, sw_station_cfg_addr(0, 1, SW_PORT_REG_CRS_CTRL),
+                 SW_PORT_CRS_EN);
+    qtest_writel(sw, sw_lut_domain_ctrl_addr(0), SW_LUT_DOMAIN_CRS_EN);
+    bctl = qtest_readw(host, ecam_addr(0, 4, 0, PCI_BRIDGE_CONTROL));
+    qtest_writew(host, ecam_addr(0, 4, 0, PCI_BRIDGE_CONTROL),
+                 bctl | PCI_BRIDGE_CTL_BUS_RESET);
+    qtest_writew(host, ecam_addr(0, 4, 0, PCI_BRIDGE_CONTROL), bctl);
+    /* Ordered Host read ensures Switch has processed posted RESET */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(1, 0, 0, PCI_PRIMARY_BUS))
+                    & 0x00ffffffU, ==, 0);
+    g_assert_cmphex(qtest_readl(sw, sw_station_cfg_addr(0, 1,
+                                                        SW_PORT_REG_CRS_CTRL)),
+                    ==, SW_PORT_CRS_EN);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_domain_ctrl_addr(0)),
+                    ==, SW_LUT_DOMAIN_CRS_EN);
+
+    qtest_quit(host);
+    qtest_quit(sw);
+
+    g_assert_true(g_file_get_contents(host_log, &host_txt, NULL, NULL));
+    g_assert_nonnull(strstr(host_txt, "status=CRS"));
+    g_assert_nonnull(strstr(host_txt, "detail=crs-sv"));
+    g_assert_nonnull(strstr(host_txt, "detail=crs-retry"));
+    g_assert_nonnull(strstr(host_txt, "reason=crs-retry-exhausted"));
+
+    unlink(host_log);
+    unlink(cfg_path);
+    rmdir(tmpdir);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1409,6 +1686,8 @@ int main(int argc, char **argv)
                    test_bridge_packet_logging);
     qtest_add_func("/pcie-remote-bridge/hot-reset-and-lut-clear",
                    test_switch_hot_reset_and_lut_clear);
+    qtest_add_func("/pcie-remote-bridge/crs-handling",
+                   test_crs_handling);
 
     return g_test_run();
 }

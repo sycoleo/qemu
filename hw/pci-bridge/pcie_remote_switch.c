@@ -176,7 +176,9 @@ static void pcie_remote_switch_handle_cfg(PcieRemoteSwitch *s,
             status = pcie_switch_cfg_read(s->sw, s->station, s->port,
                                           req.cfg_type, req.bus, req.devfn,
                                           offset, req_limit, req.size, &val);
-            if (status != PCIE_REMOTE_CPL_SC) {
+            if (status == PCIE_REMOTE_CPL_CRS) {
+                detail = "crs";
+            } else if (status != PCIE_REMOTE_CPL_SC) {
                 detail = "lut-route-miss";
             }
             pcie_remote_switch_send_cpl(s, t, seq_id, status, val,
@@ -187,7 +189,9 @@ static void pcie_remote_switch_handle_cfg(PcieRemoteSwitch *s,
             status = pcie_switch_cfg_write(s->sw, s->station, s->port,
                                            req.cfg_type, req.bus, req.devfn,
                                            offset, req_limit, val, req.size);
-            if (status != PCIE_REMOTE_CPL_SC) {
+            if (status == PCIE_REMOTE_CPL_CRS) {
+                detail = "crs";
+            } else if (status != PCIE_REMOTE_CPL_SC) {
                 detail = "lut-route-miss";
             }
             pcie_remote_switch_send_cpl(s, t, seq_id, status, 0,

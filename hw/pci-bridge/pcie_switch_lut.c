@@ -49,6 +49,16 @@ const PcieSwitchLutEntry *pcie_switch_lut_get_entry(
     return &lut->entries[idx];
 }
 
+bool pcie_switch_lut_domain_crs_enabled(const PcieSwitchLutState *lut,
+                                        uint8_t domain)
+{
+    if (!lut) {
+        return false;
+    }
+
+    return !!(lut->domain_ctrl[domain] & PCIE_SWITCH_LUT_DOMAIN_CRS_EN);
+}
+
 void pcie_switch_lut_sync_from_port(PcieSwitchLutState *lut,
                                     uint32_t station, uint32_t port,
                                     PCIDevice *dev)
@@ -178,6 +188,14 @@ static uint64_t pcie_switch_lut_read(void *opaque, hwaddr addr, unsigned size)
     const PcieSwitchLutEntry *e;
 
     if (addr < PCIE_SWITCH_LUT_ENTRY_BASE) {
+        if (addr >= PCIE_SWITCH_LUT_DOMAIN_BASE &&
+            addr < PCIE_SWITCH_LUT_DOMAIN_BASE +
+                   PCIE_SWITCH_MAX_DOMAINS * PCIE_SWITCH_LUT_DOMAIN_STRIDE) {
+            uint32_t dom = (uint32_t)((addr - PCIE_SWITCH_LUT_DOMAIN_BASE) /
+                                      PCIE_SWITCH_LUT_DOMAIN_STRIDE);
+            return s->domain_ctrl[dom];
+        }
+
         switch (addr) {
         case PCIE_SWITCH_LUT_REG_MAGIC:
             return PCIE_SWITCH_LUT_MAGIC;
@@ -251,6 +269,15 @@ static void pcie_switch_lut_write(void *opaque, hwaddr addr,
     if (addr < PCIE_SWITCH_LUT_ENTRY_BASE) {
         bool clr_ctrl = !!(v & PCIE_SWITCH_LUT_CLR_CTRL);
         uint32_t i;
+
+        if (addr >= PCIE_SWITCH_LUT_DOMAIN_BASE &&
+            addr < PCIE_SWITCH_LUT_DOMAIN_BASE +
+                   PCIE_SWITCH_MAX_DOMAINS * PCIE_SWITCH_LUT_DOMAIN_STRIDE) {
+            uint32_t dom = (uint32_t)((addr - PCIE_SWITCH_LUT_DOMAIN_BASE) /
+                                      PCIE_SWITCH_LUT_DOMAIN_STRIDE);
+            s->domain_ctrl[dom] = v & PCIE_SWITCH_LUT_DOMAIN_CRS_EN;
+            return;
+        }
 
         switch (addr) {
         case PCIE_SWITCH_LUT_REG_CLR_PORT:
@@ -368,6 +395,8 @@ static void pcie_switch_lut_reset(DeviceState *dev)
     PcieSwitchLutState *s = PCIE_SWITCH_LUT(dev);
     PcieSwitchDevice *swdev = PCIE_SWITCH_DEVICE(dev);
     uint32_t i;
+
+    memset(s->domain_ctrl, 0, sizeof(s->domain_ctrl));
 
     for (i = 0; i < s->total_ports; i++) {
         uint32_t st = i / PCIE_SWITCH_PORTS_PER_STATION;

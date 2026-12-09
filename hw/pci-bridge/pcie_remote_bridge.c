@@ -29,6 +29,11 @@
 #define TYPE_PCIE_REMOTE_BRIDGE "pcie-remote-bridge"
 OBJECT_DECLARE_SIMPLE_TYPE(PcieRemoteBridgeState, PCIE_REMOTE_BRIDGE)
 
+#define PCIE_REMOTE_DEFAULT_CRS_RETRY_MS    10U
+#define PCIE_REMOTE_DEFAULT_CRS_MAX_RETRIES 100U
+#define PCIE_REMOTE_CRS_VID_16              0x0001U
+#define PCIE_REMOTE_CRS_VID_32              0xFFFF0001U
+
 struct PcieRemoteBridgeState {
     PCIDevice parent_obj;
 
@@ -36,6 +41,8 @@ struct PcieRemoteBridgeState {
     char *path;
     bool server;
     uint32_t timeout_ms;
+    uint32_t crs_retry_interval_ms;
+    uint32_t crs_max_retries;
     char *log_file;
     char *log_format;
 
@@ -51,6 +58,17 @@ static void pcie_remote_bridge_link_cb(PcieRemoteTransport *t,
     PcieRemoteBridgeState *s = opaque;
 
     pcie_remote_log_link(s->logger, link_up, s->path);
+}
+
+static bool pcie_remote_bridge_rp_crssve_enabled(PCIDevice *rp)
+{
+    if (!rp || !rp->exp.exp_cap ||
+        pcie_cap_get_type(rp) != PCI_EXP_TYPE_ROOT_PORT) {
+        return false;
+    }
+
+    return !!(pci_get_word(rp->config + rp->exp.exp_cap + PCI_EXP_RTCTL) &
+              PCI_EXP_RTCTL_CRSSVE);
 }
 
 static uint32_t pcie_remote_bridge_cfg_read(void *opaque, uint8_t bus_num,
@@ -71,6 +89,7 @@ static uint32_t pcie_remote_bridge_cfg_read(void *opaque, uint8_t bus_num,
     unsigned eff_len;
     int64_t t0;
     int64_t rtt_us;
+    uint32_t attempt;
 
     assert(len <= 4);
 
@@ -118,38 +137,71 @@ static uint32_t pcie_remote_bridge_cfg_read(void *opaque, uint8_t bus_num,
     req.limit = cpu_to_le16((uint16_t)limit);
     req.data = 0;
 
-    pcie_remote_hdr_init(&req_hdr, PCIE_REMOTE_MSG_CFG_READ,
-                         ++s->next_seq, sizeof(req));
-    pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_TX, &req_hdr, &req,
-                          -1, NULL);
+    for (attempt = 0; ; attempt++) {
+        pcie_remote_hdr_init(&req_hdr, PCIE_REMOTE_MSG_CFG_READ,
+                             ++s->next_seq, sizeof(req));
+        pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_TX, &req_hdr, &req,
+                              -1, attempt ? "crs-retry" : NULL);
 
-    t0 = g_get_monotonic_time();
-    if (pcie_remote_transport_request_sync(s->transport, &req_hdr, &req,
-                                           &rsp_hdr, &cpl, sizeof(cpl),
-                                           &local_err) < 0) {
+        t0 = g_get_monotonic_time();
+        if (pcie_remote_transport_request_sync(s->transport, &req_hdr, &req,
+                                               &rsp_hdr, &cpl, sizeof(cpl),
+                                               &local_err) < 0) {
+            rtt_us = g_get_monotonic_time() - t0;
+            pcie_remote_log_drop(s->logger, "CFG_RD", cfg_type, bus_num, devfn,
+                                 (uint16_t)addr, (uint8_t)eff_len,
+                                 error_get_pretty(local_err), rtt_us);
+            error_free(local_err);
+            return ~0U;
+        }
         rtt_us = g_get_monotonic_time() - t0;
-        pcie_remote_log_drop(s->logger, "CFG_RD", cfg_type, bus_num, devfn,
-                             (uint16_t)addr, (uint8_t)eff_len,
-                             error_get_pretty(local_err), rtt_us);
-        error_free(local_err);
+
+        if (le16_to_cpu(rsp_hdr.type) != PCIE_REMOTE_MSG_CPL ||
+            le32_to_cpu(rsp_hdr.payload_len) != sizeof(cpl)) {
+            pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_RX, &rsp_hdr, NULL,
+                                  rtt_us, "invalid-cpl");
+            return ~0U;
+        }
+
+        if (cpl.status == PCIE_REMOTE_CPL_SC) {
+            pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_RX, &rsp_hdr, &cpl,
+                                  rtt_us, NULL);
+            return le32_to_cpu(cpl.data);
+        }
+
+        if (cpl.status == PCIE_REMOTE_CPL_CRS) {
+            /*
+             * Per PCIe Base Spec (2.3.1 / 2.3.2): if the Root Port has CRS
+             * Software Visibility enabled (RTCTL.CRSSVE=1) and this Config
+             * Read includes both bytes of the Vendor ID (offset 0, 2B or 4B),
+             * synthesize 0x0001 / 0xFFFF0001 instead of retrying in hardware.
+             */
+            if (pcie_remote_bridge_rp_crssve_enabled(rp) &&
+                addr == PCI_VENDOR_ID && (eff_len == 2 || eff_len == 4)) {
+                pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_RX, &rsp_hdr,
+                                      &cpl, rtt_us, "crs-sv");
+                return (eff_len == 2) ? PCIE_REMOTE_CRS_VID_16
+                                      : PCIE_REMOTE_CRS_VID_32;
+            }
+
+            pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_RX, &rsp_hdr, &cpl,
+                                  rtt_us, "crs-retry");
+            if (attempt >= s->crs_max_retries) {
+                pcie_remote_log_drop(s->logger, "CFG_RD", cfg_type, bus_num,
+                                     devfn, (uint16_t)addr, (uint8_t)eff_len,
+                                     "crs-retry-exhausted", rtt_us);
+                return ~0U;
+            }
+            if (s->crs_retry_interval_ms > 0) {
+                g_usleep((gulong)s->crs_retry_interval_ms * 1000UL);
+            }
+            continue;
+        }
+
+        pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_RX, &rsp_hdr, &cpl,
+                              rtt_us, NULL);
         return ~0U;
     }
-    rtt_us = g_get_monotonic_time() - t0;
-
-    if (le16_to_cpu(rsp_hdr.type) != PCIE_REMOTE_MSG_CPL ||
-        le32_to_cpu(rsp_hdr.payload_len) != sizeof(cpl)) {
-        pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_RX, &rsp_hdr, NULL,
-                              rtt_us, "invalid-cpl");
-        return ~0U;
-    }
-
-    pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_RX, &rsp_hdr, &cpl,
-                          rtt_us, NULL);
-    if (cpl.status != PCIE_REMOTE_CPL_SC) {
-        return ~0U;
-    }
-
-    return le32_to_cpu(cpl.data);
 }
 
 static void pcie_remote_bridge_cfg_write(void *opaque, uint8_t bus_num,
@@ -171,6 +223,7 @@ static void pcie_remote_bridge_cfg_write(void *opaque, uint8_t bus_num,
     unsigned eff_len;
     int64_t t0;
     int64_t rtt_us;
+    uint32_t attempt;
 
     assert(len <= 4);
 
@@ -214,31 +267,51 @@ static void pcie_remote_bridge_cfg_write(void *opaque, uint8_t bus_num,
     req.limit = cpu_to_le16((uint16_t)limit);
     req.data = cpu_to_le32(val);
 
-    pcie_remote_hdr_init(&req_hdr, PCIE_REMOTE_MSG_CFG_WRITE,
-                         ++s->next_seq, sizeof(req));
-    pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_TX, &req_hdr, &req,
-                          -1, NULL);
+    for (attempt = 0; ; attempt++) {
+        pcie_remote_hdr_init(&req_hdr, PCIE_REMOTE_MSG_CFG_WRITE,
+                             ++s->next_seq, sizeof(req));
+        pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_TX, &req_hdr, &req,
+                              -1, attempt ? "crs-retry" : NULL);
 
-    t0 = g_get_monotonic_time();
-    if (pcie_remote_transport_request_sync(s->transport, &req_hdr, &req,
-                                           &rsp_hdr, &cpl, sizeof(cpl),
-                                           &local_err) < 0) {
+        t0 = g_get_monotonic_time();
+        if (pcie_remote_transport_request_sync(s->transport, &req_hdr, &req,
+                                               &rsp_hdr, &cpl, sizeof(cpl),
+                                               &local_err) < 0) {
+            rtt_us = g_get_monotonic_time() - t0;
+            pcie_remote_log_drop(s->logger, "CFG_WR", cfg_type, bus_num, devfn,
+                                 (uint16_t)addr, (uint8_t)eff_len,
+                                 error_get_pretty(local_err), rtt_us);
+            error_free(local_err);
+            return;
+        }
         rtt_us = g_get_monotonic_time() - t0;
-        pcie_remote_log_drop(s->logger, "CFG_WR", cfg_type, bus_num, devfn,
-                             (uint16_t)addr, (uint8_t)eff_len,
-                             error_get_pretty(local_err), rtt_us);
-        error_free(local_err);
-        return;
-    }
-    rtt_us = g_get_monotonic_time() - t0;
 
-    if (le16_to_cpu(rsp_hdr.type) == PCIE_REMOTE_MSG_CPL &&
-        le32_to_cpu(rsp_hdr.payload_len) == sizeof(cpl)) {
+        if (le16_to_cpu(rsp_hdr.type) != PCIE_REMOTE_MSG_CPL ||
+            le32_to_cpu(rsp_hdr.payload_len) != sizeof(cpl)) {
+            pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_RX, &rsp_hdr, NULL,
+                                  rtt_us, "invalid-cpl");
+            return;
+        }
+
+        if (cpl.status == PCIE_REMOTE_CPL_CRS) {
+            /* CRS Software Visibility never applies to Configuration Writes */
+            pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_RX, &rsp_hdr, &cpl,
+                                  rtt_us, "crs-retry");
+            if (attempt >= s->crs_max_retries) {
+                pcie_remote_log_drop(s->logger, "CFG_WR", cfg_type, bus_num,
+                                     devfn, (uint16_t)addr, (uint8_t)eff_len,
+                                     "crs-retry-exhausted", rtt_us);
+                return;
+            }
+            if (s->crs_retry_interval_ms > 0) {
+                g_usleep((gulong)s->crs_retry_interval_ms * 1000UL);
+            }
+            continue;
+        }
+
         pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_RX, &rsp_hdr, &cpl,
                               rtt_us, NULL);
-    } else {
-        pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_RX, &rsp_hdr, NULL,
-                              rtt_us, "invalid-cpl");
+        return;
     }
 }
 
@@ -304,6 +377,24 @@ static void pcie_remote_bridge_realize(PCIDevice *d, Error **errp)
         pcie_remote_transport_destroy(s->transport);
         s->transport = NULL;
         goto err_cap;
+    }
+
+    /*
+     * Advertise CRS Software Visibility on the parent Root Port so the Guest
+     * OS / firmware can opt into CRS SV via RTCTL.CRSSVE.
+     */
+    {
+        PCIDevice *rp = pci_bridge_get_device(bus);
+
+        if (rp && rp->exp.exp_cap &&
+            pcie_cap_get_type(rp) == PCI_EXP_TYPE_ROOT_PORT) {
+            pci_word_test_and_set_mask(rp->config + rp->exp.exp_cap +
+                                       PCI_EXP_RTCAP,
+                                       PCI_EXP_RTCAP_CRSVIS);
+            pci_word_test_and_set_mask(rp->wmask + rp->exp.exp_cap +
+                                       PCI_EXP_RTCTL,
+                                       PCI_EXP_RTCTL_CRSSVE);
+        }
     }
 
     pci_bus_set_remote_cfg_ops(bus, &pcie_remote_bridge_cfg_ops, s);
@@ -379,6 +470,12 @@ static Property pcie_remote_bridge_props[] = {
     DEFINE_PROP_BOOL("server", PcieRemoteBridgeState, server, false),
     DEFINE_PROP_UINT32("timeout-ms", PcieRemoteBridgeState, timeout_ms,
                        PCIE_REMOTE_DEFAULT_TIMEOUT_MS),
+    DEFINE_PROP_UINT32("crs-retry-interval-ms", PcieRemoteBridgeState,
+                       crs_retry_interval_ms,
+                       PCIE_REMOTE_DEFAULT_CRS_RETRY_MS),
+    DEFINE_PROP_UINT32("crs-max-retries", PcieRemoteBridgeState,
+                       crs_max_retries,
+                       PCIE_REMOTE_DEFAULT_CRS_MAX_RETRIES),
     DEFINE_PROP_STRING("log-file", PcieRemoteBridgeState, log_file),
     DEFINE_PROP_STRING("log-format", PcieRemoteBridgeState, log_format),
     DEFINE_PROP_END_OF_LIST(),

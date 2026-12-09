@@ -25,6 +25,7 @@
 #define PCIE_SWITCH_PORTS_PER_STATION   4U
 #define PCIE_SWITCH_MAX_PORTS \
     (PCIE_SWITCH_MAX_STATIONS * PCIE_SWITCH_PORTS_PER_STATION)
+#define PCIE_SWITCH_MAX_DOMAINS         256U
 
 /* Switch internal MMIO bus layout (1 MiB total aperture) */
 #define PCIE_SWITCH_MMIO_SIZE           0x100000ULL
@@ -34,6 +35,10 @@
 #define PCIE_SWITCH_PORT_CFG_SIZE       0x1000ULL
 #define PCIE_SWITCH_STATION_MMIO_SIZE \
     (PCIE_SWITCH_PORTS_PER_STATION * PCIE_SWITCH_PORT_CFG_SIZE)
+
+/* Switch Port private CSR (Station MMIO only; not writable via Host CFG) */
+#define PCIE_SWITCH_PORT_REG_CRS_CTRL   0x0200U
+#define PCIE_SWITCH_PORT_CRS_EN         (1U << 0)
 
 /* Lookup Table (LUT) MMIO Register Map (relative to PCIE_SWITCH_LUT_OFFSET) */
 #define PCIE_SWITCH_LUT_MAGIC           0x5053574CU /* "PSWL" */
@@ -53,6 +58,11 @@
 #define PCIE_SWITCH_LUT_CLR_ALL_TRIG    (1U << 0)
 #define PCIE_SWITCH_LUT_CLR_CTRL        (1U << 8)
 #define PCIE_SWITCH_LUT_CLR_DSP_ONLY    (1U << 9)
+
+/* Per-domain LUT control registers: 0x0400 + domain * 4 (0x0400..0x07FF) */
+#define PCIE_SWITCH_LUT_DOMAIN_BASE     0x0400U
+#define PCIE_SWITCH_LUT_DOMAIN_STRIDE   0x0004U
+#define PCIE_SWITCH_LUT_DOMAIN_CRS_EN   (1U << 0)
 
 #define PCIE_SWITCH_LUT_ENTRY_BASE      0x1000U
 #define PCIE_SWITCH_LUT_ENTRY_STRIDE    0x0040U
@@ -143,6 +153,7 @@ struct PcieSwitchLutState {
     uint32_t total_ports;
 
     MemoryRegion mmio;
+    uint32_t domain_ctrl[PCIE_SWITCH_MAX_DOMAINS];
     PcieSwitchLutEntry entries[PCIE_SWITCH_MAX_PORTS];
     PcieSwitchLutEntry reset_entries[PCIE_SWITCH_MAX_PORTS];
 };
@@ -159,6 +170,7 @@ struct PcieSwitchPortState {
     uint8_t revision;
     char *bus_name_buf;
     bool in_hot_reset;
+    bool crs_enable;
 };
 
 struct PcieSwitchPciHostState {
@@ -209,6 +221,8 @@ void pcie_switch_lut_set_initial_entry(PcieSwitchLutState *lut,
                                        const PcieSwitchLutEntry *entry);
 const PcieSwitchLutEntry *pcie_switch_lut_get_entry(
     const PcieSwitchLutState *lut, uint32_t station, uint32_t port);
+bool pcie_switch_lut_domain_crs_enabled(const PcieSwitchLutState *lut,
+                                        uint8_t domain);
 void pcie_switch_lut_sync_from_port(PcieSwitchLutState *lut,
                                     uint32_t station, uint32_t port,
                                     PCIDevice *dev);
