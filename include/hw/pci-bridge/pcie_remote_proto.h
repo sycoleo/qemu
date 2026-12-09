@@ -24,18 +24,24 @@
 #define PCIE_REMOTE_FEAT_MEM          (1U << 1)
 #define PCIE_REMOTE_FEAT_MSI          (1U << 2)
 #define PCIE_REMOTE_FEAT_SHM          (1U << 3)
+#define PCIE_REMOTE_FEAT_RESET        (1U << 4)
 
 typedef enum PcieRemoteMsgType {
     PCIE_REMOTE_MSG_HELLO      = 1,
     PCIE_REMOTE_MSG_CFG_READ   = 2,
     PCIE_REMOTE_MSG_CFG_WRITE  = 3,
     PCIE_REMOTE_MSG_CPL        = 4,
-    /* Reserved for future phases */
     PCIE_REMOTE_MSG_RESET      = 5,
+    /* Reserved for future phases */
     PCIE_REMOTE_MSG_MEM_READ   = 10,
     PCIE_REMOTE_MSG_MEM_WRITE  = 11,
     PCIE_REMOTE_MSG_MSI        = 12,
 } PcieRemoteMsgType;
+
+typedef enum PcieRemoteResetType {
+    PCIE_REMOTE_RESET_HOT         = 0, /* Secondary Bus Reset (non-sticky) */
+    PCIE_REMOTE_RESET_FUNDAMENTAL = 1, /* Fundamental / Cold Reset */
+} PcieRemoteResetType;
 
 typedef enum PcieRemoteCfgType {
     PCIE_REMOTE_CFG_TYPE0 = 0,
@@ -83,10 +89,16 @@ typedef struct QEMU_PACKED PcieRemoteCpl {
     uint32_t data;
 } PcieRemoteCpl;
 
+typedef struct QEMU_PACKED PcieRemoteResetReq {
+    uint8_t reset_type;
+    uint8_t reserved[7];
+} PcieRemoteResetReq;
+
 QEMU_BUILD_BUG_ON(sizeof(PcieRemoteMsgHdr) != 20);
 QEMU_BUILD_BUG_ON(sizeof(PcieRemoteHello) != 16);
 QEMU_BUILD_BUG_ON(sizeof(PcieRemoteCfgReq) != 16);
 QEMU_BUILD_BUG_ON(sizeof(PcieRemoteCpl) != 8);
+QEMU_BUILD_BUG_ON(sizeof(PcieRemoteResetReq) != 8);
 
 #define PCIE_REMOTE_MAX_MSG_SIZE \
     (sizeof(PcieRemoteMsgHdr) + PCIE_REMOTE_MAX_PAYLOAD_SIZE)

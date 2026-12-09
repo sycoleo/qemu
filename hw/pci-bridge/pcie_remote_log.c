@@ -413,6 +413,56 @@ void pcie_remote_log_frame(PcieRemoteLogger *log,
         return;
     }
 
+    if (type == PCIE_REMOTE_MSG_RESET &&
+        payload && len == sizeof(PcieRemoteResetReq)) {
+        PcieRemoteResetReq rreq;
+        const char *rt;
+
+        memcpy(&rreq, payload, sizeof(rreq));
+        switch (rreq.reset_type) {
+        case PCIE_REMOTE_RESET_HOT:
+            rt = "HOT";
+            break;
+        case PCIE_REMOTE_RESET_FUNDAMENTAL:
+            rt = "FUNDAMENTAL";
+            break;
+        default:
+            rt = "UNKNOWN";
+            break;
+        }
+
+        trace_pcie_remote_reset(label, dir_s, seq, rt, detail ? detail : "");
+        if (!log->fp) {
+            return;
+        }
+
+        ts_us = g_get_real_time();
+        line = g_string_sized_new(144);
+        if (log->format == PCIE_REMOTE_LOG_FMT_TEXT) {
+            log_append_ts_text(line, ts_us, label);
+            g_string_append_printf(line, "%s seq=%u RESET type=%s",
+                                   dir_s, seq, rt);
+            if (detail && detail[0]) {
+                g_string_append_printf(line, " detail=%s", detail);
+            }
+        } else {
+            g_string_append_printf(line, "{\"ts_us\":%" PRId64 ",\"label\":",
+                                   ts_us);
+            json_append_escaped(line, label);
+            g_string_append_printf(line,
+                                   ",\"dir\":\"%s\",\"seq\":%u,"
+                                   "\"type\":\"RESET\",\"reset_type\":\"%s\"",
+                                   dir_s, seq, rt);
+            if (detail && detail[0]) {
+                g_string_append(line, ",\"detail\":");
+                json_append_escaped(line, detail);
+            }
+            g_string_append_c(line, '}');
+        }
+        log_write_line(log, line->str);
+        return;
+    }
+
     /* Generic fallback for future (MEM/MSI/RESET) or malformed frames */
     trace_pcie_remote_msg_raw(label, dir_s, seq, msg_type_str(type), type, len);
     if (!log->fp) {

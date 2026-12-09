@@ -33,7 +33,7 @@ Host QEMU (x86_64 q35 / aarch64 virt)            Switch QEMU (x86_64 / RISC-V So
 | Layer | Files | Purpose |
 | :--- | :--- | :--- |
 | PCI core hook | `include/hw/pci/pci_bus.h`, `hw/pci/pci.c`, `hw/pci/pcie_host.c`, `hw/pci/pci_host.c` | `PCIBusRemoteCfgOps` registration & `pci_find_remote_cfg_bus()` interception for ECAM (4KB) and legacy CF8/CFC (256B) |
-| Wire protocol | `include/hw/pci-bridge/pcie_remote_proto.h` | Little-endian fixed-size frames (`HELLO`, `CFG_READ`, `CFG_WRITE`, `CPL`; reserved: `RESET`, `MEM_READ`, `MEM_WRITE`, `MSI`) |
+| Wire protocol | `include/hw/pci-bridge/pcie_remote_proto.h` | Little-endian fixed-size frames (`HELLO`, `CFG_READ`, `CFG_WRITE`, `CPL`, `RESET`; reserved: `MEM_READ`, `MEM_WRITE`, `MSI`) |
 | Transport abstraction | `include/hw/pci-bridge/pcie_remote_transport.h`, `hw/pci-bridge/pcie_remote_transport.c`, `hw/pci-bridge/pcie_remote_transport_unix.c` | Backend registry (`PcieRemoteTransportOps`) and Phase 1 Unix Domain Socket backend (`unix`) |
 | Packet logging | `include/hw/pci-bridge/pcie_remote_log.h`, `hw/pci-bridge/pcie_remote_log.c`, `hw/pci-bridge/trace-events` | Dual-side (`log-file`, `log-format=text\|json`) packet/link/drop logger + QEMU `-trace pcie_remote_*` events |
 | Host bridge device | `hw/pci-bridge/pcie_remote_bridge.c` | `pcie-remote-bridge` (`PCIDevice`) attached behind `pcie-root-port` |
@@ -81,9 +81,11 @@ Host QEMU (x86_64 q35 / aarch64 virt)            Switch QEMU (x86_64 / RISC-V So
 ## Roadmap
 
 - **Phase 1 (Done)**: Type 0/Type 1 CfgRd & CfgWr, ECAM 4KB + CF8/CFC 256B,
-  abstract Transport + Unix Socket backend, Host enumeration, custom `pcie-switch-usp`.
+  abstract Transport + Unix Socket backend, Host enumeration, custom `pcie-switch-usp`,
+  dual-side packet logging, multi-domain `pcie-switch` (Stations/LUT/CSR bus),
+  Secondary Bus Reset / Hot Reset propagation (`PCIE_REMOTE_MSG_RESET`).
 - **Phase 2+ (Planned)**: Shared Memory transport backend, MemRd/MemWr (BAR MMIO),
-  DMA / upstream memory access, MSI/MSI-X forwarding, Secondary Bus Reset propagation.
+  DMA / upstream memory access, MSI/MSI-X forwarding.
 
 ## Testing & Verification
 

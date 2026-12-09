@@ -13,6 +13,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
+#include "qemu/range.h"
 #include "hw/pci/pci_device.h"
 #include "hw/pci/pci_regs.h"
 #include "hw/qdev-properties.h"
@@ -79,6 +80,94 @@ void pcie_switch_lut_sync_from_port(PcieSwitchLutState *lut,
     e->pref_limit = pci_get_word(dev->config + PCI_PREF_MEMORY_LIMIT);
     e->pref_base_upper32 = pci_get_long(dev->config + PCI_PREF_BASE_UPPER32);
     e->pref_limit_upper32 = pci_get_long(dev->config + PCI_PREF_LIMIT_UPPER32);
+}
+
+void pcie_switch_lut_sync_from_port_range(PcieSwitchLutState *lut,
+                                          uint32_t station, uint32_t port,
+                                          PCIDevice *dev,
+                                          uint32_t address, int len)
+{
+    PcieSwitchLutEntry *e;
+    uint32_t idx;
+
+    if (!lut || !dev || len <= 0 || station >= lut->num_stations ||
+        port >= PCIE_SWITCH_PORTS_PER_STATION) {
+        return;
+    }
+
+    idx = pcie_switch_port_index(station, port);
+    e = &lut->entries[idx];
+
+    if (ranges_overlap(address, len, PCI_PRIMARY_BUS, 3)) {
+        e->primary_bus = dev->config[PCI_PRIMARY_BUS];
+        e->secondary_bus = dev->config[PCI_SECONDARY_BUS];
+        e->subordinate_bus = dev->config[PCI_SUBORDINATE_BUS];
+    }
+    if (ranges_overlap(address, len, PCI_IO_BASE, 2)) {
+        e->io_base = dev->config[PCI_IO_BASE];
+        e->io_limit = dev->config[PCI_IO_LIMIT];
+    }
+    if (ranges_overlap(address, len, PCI_MEMORY_BASE, 4)) {
+        e->mem_base = pci_get_word(dev->config + PCI_MEMORY_BASE);
+        e->mem_limit = pci_get_word(dev->config + PCI_MEMORY_LIMIT);
+    }
+    if (ranges_overlap(address, len, PCI_PREF_MEMORY_BASE, 4)) {
+        e->pref_base = pci_get_word(dev->config + PCI_PREF_MEMORY_BASE);
+        e->pref_limit = pci_get_word(dev->config + PCI_PREF_MEMORY_LIMIT);
+    }
+    if (ranges_overlap(address, len, PCI_PREF_BASE_UPPER32, 8)) {
+        e->pref_base_upper32 = pci_get_long(dev->config +
+                                            PCI_PREF_BASE_UPPER32);
+        e->pref_limit_upper32 = pci_get_long(dev->config +
+                                             PCI_PREF_LIMIT_UPPER32);
+    }
+    if (ranges_overlap(address, len, PCI_IO_BASE_UPPER16, 4)) {
+        e->io_base_upper16 = pci_get_word(dev->config + PCI_IO_BASE_UPPER16);
+        e->io_limit_upper16 = pci_get_word(dev->config + PCI_IO_LIMIT_UPPER16);
+    }
+}
+
+static void pcie_switch_lut_clear_entry(PcieSwitchLutState *s,
+                                        uint32_t idx, bool clear_ctrl)
+{
+    PcieSwitchDevice *swdev = PCIE_SWITCH_DEVICE(s);
+    PcieSwitchLutEntry *e;
+
+    if (idx >= s->total_ports) {
+        return;
+    }
+
+    e = &s->entries[idx];
+    e->primary_bus = 0;
+    e->secondary_bus = 0;
+    e->subordinate_bus = 0;
+    e->io_base = 0;
+    e->io_limit = 0;
+    e->io_base_upper16 = 0;
+    e->io_limit_upper16 = 0;
+    e->mem_base = 0;
+    e->mem_limit = 0;
+    e->pref_base = 0;
+    e->pref_limit = 0;
+    e->pref_base_upper32 = 0;
+    e->pref_limit_upper32 = 0;
+
+    if (clear_ctrl) {
+        PcieSwitchPortState *port_dev;
+
+        e->enable = false;
+        e->type = PCIE_SWITCH_PORT_DSP;
+        e->domain = 0;
+        e->dev_num = 0;
+
+        port_dev = swdev->sw ? pcie_switch_get_port(
+            swdev->sw,
+            idx / PCIE_SWITCH_PORTS_PER_STATION,
+            idx % PCIE_SWITCH_PORTS_PER_STATION) : NULL;
+        if (port_dev) {
+            pcie_switch_port_set_type(port_dev, e->type);
+        }
+    }
 }
 
 static uint64_t pcie_switch_lut_read(void *opaque, hwaddr addr, unsigned size)
@@ -160,6 +249,39 @@ static void pcie_switch_lut_write(void *opaque, hwaddr addr,
     uint32_t port;
 
     if (addr < PCIE_SWITCH_LUT_ENTRY_BASE) {
+        bool clr_ctrl = !!(v & PCIE_SWITCH_LUT_CLR_CTRL);
+        uint32_t i;
+
+        switch (addr) {
+        case PCIE_SWITCH_LUT_REG_CLR_PORT:
+            pcie_switch_lut_clear_entry(s, v & PCIE_SWITCH_LUT_CLR_ID_MASK,
+                                        clr_ctrl);
+            break;
+        case PCIE_SWITCH_LUT_REG_CLR_DOMAIN: {
+            uint8_t dom = v & PCIE_SWITCH_LUT_CLR_ID_MASK;
+            bool dsp_only = !!(v & PCIE_SWITCH_LUT_CLR_DSP_ONLY);
+
+            for (i = 0; i < s->total_ports; i++) {
+                if (s->entries[i].domain != dom) {
+                    continue;
+                }
+                if (dsp_only && s->entries[i].type != PCIE_SWITCH_PORT_DSP) {
+                    continue;
+                }
+                pcie_switch_lut_clear_entry(s, i, clr_ctrl);
+            }
+            break;
+        }
+        case PCIE_SWITCH_LUT_REG_CLR_ALL:
+            if (v & PCIE_SWITCH_LUT_CLR_ALL_TRIG) {
+                for (i = 0; i < s->total_ports; i++) {
+                    pcie_switch_lut_clear_entry(s, i, clr_ctrl);
+                }
+            }
+            break;
+        default:
+            break;
+        }
         return;
     }
 

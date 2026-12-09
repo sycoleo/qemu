@@ -35,6 +35,9 @@
 | `0x0008` | `NUM_STATIONS` | RO | 当前配置的 Station 数量 `n` (`1..20`) |
 | `0x000C` | `PORTS_PER_STATION` | RO | 固定 `4` |
 | `0x0010` | `TOTAL_PORTS` | RO | 总 Port 数 `n * 4` (`4..80`) |
+| `0x0020` | `CLR_PORT` | WO | 按 Port 清除 LUT 表项（读返回 `0`，`PORT_IDX >= TOTAL_PORTS` 时忽略）：<br>`[7:0]` `PORT_IDX` (`station * 4 + port`)<br>`[8]` `CLR_CTRL` (`0`=仅清 `BUS_NUM` 与全部 base/limit 窗口；`1`=连同 `PORT_CTRL` 清零，并将对应 Port 类型同步恢复为 `DSP`) |
+| `0x0024` | `CLR_DOMAIN` | WO | 按 Domain 清除 LUT 表项（读返回 `0`）：<br>`[7:0]` `DOMAIN_ID` (`0..255`)<br>`[8]` `CLR_CTRL` (`0`=仅清 `BUS_NUM` 与全部 base/limit 窗口；`1`=连同 `PORT_CTRL` 清零并同步恢复为 `DSP`)<br>`[9]` `DSP_ONLY` (`0`=清除同 domain 全部端口，`1`=仅清除同 domain 的 DSP) |
+| `0x0028` | `CLR_ALL` | WO | 清除全部 LUT 表项（读返回 `0`）：<br>`[0]` `TRIGGER` (写 `1` 触发，写 `0` 无操作)<br>`[8]` `CLR_CTRL` (`0`=仅清 `BUS_NUM` 与全部 base/limit 窗口；`1`=连同 `PORT_CTRL` 清零并同步恢复为 `DSP`) |
 
 ### 2.2 每 Port 表项寄存器
 
@@ -58,12 +61,16 @@ entry_base(station, port) = 0x1000 + (station * 4 + port) * 0x40
 | `+0x1C` | `PREF_LIMIT_UPPER32` | RW | `[31:0]` 64-bit Prefetchable Limit 高 32 位 | `0x2C` Prefetchable Limit Upper 32 |
 | `+0x20` ~ `+0x3C` | `RESERVED` | RO | 保留，读返回 `0` | — |
 
-### 2.3 双向同步语义
+### 2.3 双向同步与 Hot Reset 语义
 
-- **Host 枚举 / Station Config Space 写入 -> LUT**：对任意 Port 执行 PCIe Config Write（来自 Host 远程桥或 Switch CPU 访问 Station MMIO）时，`pcie-switch-port` 自动将最新的 `Primary/Secondary/Subordinate Bus` 以及 `IO/Mem/PrefMem Base & Limit` 镜像到 LUT 对应表项。
+- **Host 枚举 / Station Config Space 写入 -> LUT**：对任意 Port 执行 PCIe Config Write 时，`pcie-switch-port` 仅按写入偏移范围将 `Primary/Secondary/Subordinate Bus` 以及 `IO/Mem/PrefMem Base & Limit` 镜像到 LUT 对应表项。
 - **Switch CPU 写 LUT -> Port**：
   - 写 `PORT_CTRL` 立即生效于后续 CFG 路由，并更新 Port 的 `PCI_EXP_FLAGS_TYPE` 与 `Device ID`。
   - 写 `BUS_NUM` / `IO_*` / `MEM_WIN` / `PREF_*` 会同步回写对应 Port 的 PCIe Config Space（保留硬件只读能力位如 `PCI_PREF_RANGE_TYPE_64`）并刷新桥映射。
+- **Hot Reset（Secondary Bus Reset）与 LUT 清除**：
+  - Root Port SBR 经桥以无 CPL 的单向 `PCIE_REMOTE_MSG_RESET (HOT)` 转发给 Switch USP，对入口 USP、同 domain 已使能 DSP 及下游 EP 执行 Non-Sticky Reset（复位非粘性寄存器与设备状态，保留 AER RWS/RW1CS/ROS 与 PCIe `LNKCTL2`/`LNKSTA2` 等 Sticky 寄存器）。
+  - Switch USP SBR 对同 domain 已使能 DSP 及下游 EP 执行 Non-Sticky Reset（USP 自身不复位）；Switch DSP SBR 对其下游 EP 执行 Non-Sticky Reset（DSP 自身不复位）。
+  - **Hot Reset 不会自动清除 LUT**；Switch CPU 可按需写 `CLR_PORT` / `CLR_DOMAIN` / `CLR_ALL` 清除对应 LUT 表项（仅清除 LUT 中的路由/窗口字段，不回写 Port PCIe Config Space 的 bus/window 寄存器；当 `CLR_CTRL=1` 时同步将对应 Port 类型/DID 恢复为 `DSP`）。
 
 ---
 

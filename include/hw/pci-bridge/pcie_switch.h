@@ -44,6 +44,15 @@
 #define PCIE_SWITCH_LUT_REG_NUM_ST      0x0008U
 #define PCIE_SWITCH_LUT_REG_PORTS_ST    0x000CU
 #define PCIE_SWITCH_LUT_REG_TOTAL_PORTS 0x0010U
+#define PCIE_SWITCH_LUT_REG_CLR_PORT    0x0020U
+#define PCIE_SWITCH_LUT_REG_CLR_DOMAIN  0x0024U
+#define PCIE_SWITCH_LUT_REG_CLR_ALL     0x0028U
+
+/* LUT clear control bitfields (for CLR_PORT / CLR_DOMAIN / CLR_ALL) */
+#define PCIE_SWITCH_LUT_CLR_ID_MASK     0xFFU
+#define PCIE_SWITCH_LUT_CLR_ALL_TRIG    (1U << 0)
+#define PCIE_SWITCH_LUT_CLR_CTRL        (1U << 8)
+#define PCIE_SWITCH_LUT_CLR_DSP_ONLY    (1U << 9)
 
 #define PCIE_SWITCH_LUT_ENTRY_BASE      0x1000U
 #define PCIE_SWITCH_LUT_ENTRY_STRIDE    0x0040U
@@ -149,6 +158,7 @@ struct PcieSwitchPortState {
     uint16_t dsp_device_id;
     uint8_t revision;
     char *bus_name_buf;
+    bool in_hot_reset;
 };
 
 struct PcieSwitchPciHostState {
@@ -202,6 +212,10 @@ const PcieSwitchLutEntry *pcie_switch_lut_get_entry(
 void pcie_switch_lut_sync_from_port(PcieSwitchLutState *lut,
                                     uint32_t station, uint32_t port,
                                     PCIDevice *dev);
+void pcie_switch_lut_sync_from_port_range(PcieSwitchLutState *lut,
+                                          uint32_t station, uint32_t port,
+                                          PCIDevice *dev,
+                                          uint32_t address, int len);
 
 /* Station & Port APIs */
 PcieSwitchPortState *pcie_switch_get_port(PcieSwitchState *sw,
@@ -210,6 +224,14 @@ void pcie_switch_port_set_type(PcieSwitchPortState *port,
                                PcieSwitchPortType type);
 void pcie_switch_port_sync_from_lut(PcieSwitchPortState *port,
                                     const PcieSwitchLutEntry *entry);
+
+/* Non-sticky Hot Reset APIs */
+void pcie_switch_hot_reset_device(PCIDevice *dev);
+void pcie_switch_hot_reset_bus(PCIBus *bus);
+void pcie_switch_hot_reset_domain(PcieSwitchState *sw, uint8_t domain,
+                                  bool include_usp);
+void pcie_switch_hot_reset_ingress(PcieSwitchState *sw,
+                                   uint32_t in_station, uint32_t in_port);
 
 /* LUT-driven CFG routing entry points (used by pcie-remote-switch) */
 bool pcie_switch_validate_port(const PcieSwitchState *sw,

@@ -332,6 +332,47 @@ static void pcie_remote_bridge_exit(PCIDevice *d)
     pcie_cap_exit(d);
 }
 
+static void pcie_remote_bridge_reset(DeviceState *qdev)
+{
+    PcieRemoteBridgeState *s = PCIE_REMOTE_BRIDGE(qdev);
+    PCIDevice *d = PCI_DEVICE(qdev);
+    PCIBus *bus = pci_get_bus(d);
+    PCIDevice *rp = bus ? pci_bridge_get_device(bus) : NULL;
+    PcieRemoteMsgHdr hdr;
+    PcieRemoteResetReq req;
+    Error *local_err = NULL;
+
+    if (!s->transport || !rp) {
+        return;
+    }
+
+    /*
+     * Only forward PCIe in-band Hot Reset when triggered by Root Port
+     * Secondary Bus Reset (0 -> 1). Board-level Host cold reboot (PERST#,
+     * where SBR is 0) is not an in-band PCIe link reset.
+     */
+    if (!(pci_get_word(rp->config + PCI_BRIDGE_CONTROL) &
+          PCI_BRIDGE_CTL_BUS_RESET)) {
+        return;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.reset_type = PCIE_REMOTE_RESET_HOT;
+    pcie_remote_hdr_init(&hdr, PCIE_REMOTE_MSG_RESET,
+                         ++s->next_seq, sizeof(req));
+    pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_TX, &hdr, &req,
+                          -1, "rp-sbr");
+
+    /* Hot Reset is a posted in-band signal (no CPL) */
+    if (pcie_remote_transport_send_msg(s->transport, &hdr, &req,
+                                       &local_err) < 0) {
+        pcie_remote_log_drop(s->logger, "RESET", PCIE_REMOTE_CFG_TYPE0,
+                             rp->config[PCI_SECONDARY_BUS], 0, 0, 0,
+                             error_get_pretty(local_err), -1);
+        error_free(local_err);
+    }
+}
+
 static Property pcie_remote_bridge_props[] = {
     DEFINE_PROP_STRING("transport", PcieRemoteBridgeState, transport_type),
     DEFINE_PROP_STRING("path", PcieRemoteBridgeState, path),
@@ -355,6 +396,7 @@ static void pcie_remote_bridge_class_init(ObjectClass *klass, void *data)
     k->class_id = PCI_CLASS_BRIDGE_OTHER;
 
     dc->desc = "PCIe Remote Cross-QEMU Bridge (Host side)";
+    dc->reset = pcie_remote_bridge_reset;
     set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
     device_class_set_props(dc, pcie_remote_bridge_props);
 }

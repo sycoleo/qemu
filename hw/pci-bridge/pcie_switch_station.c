@@ -17,6 +17,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
+#include "qemu/range.h"
 #include "qemu/units.h"
 #include "hw/pci/msi.h"
 #include "hw/pci/pci.h"
@@ -173,14 +174,48 @@ static void pcie_switch_port_write_config(PCIDevice *d, uint32_t address,
                                           uint32_t val, int len)
 {
     PcieSwitchPortState *s = PCIE_SWITCH_PORT(d);
+    PCIBridge *br = PCI_BRIDGE(d);
+    uint16_t oldctl = pci_get_word(d->config + PCI_BRIDGE_CONTROL);
+    uint16_t newctl;
 
-    pci_bridge_write_config(d, address, val, len);
+    /*
+     * Perform standard PCI-to-PCI bridge config write without letting
+     * pci_bridge_write_config() trigger a generic bus_cold_reset(), so we
+     * can run our LUT-aware non-sticky Hot Reset cleanly once on 0->1 SBR.
+     */
+    pci_default_write_config(d, address, val, len);
+
+    if (ranges_overlap(address, len, PCI_COMMAND, 2) ||
+        ranges_overlap(address, len, PCI_IO_BASE, 2) ||
+        ranges_overlap(address, len, PCI_MEMORY_BASE, 20) ||
+        ranges_overlap(address, len, PCI_BRIDGE_CONTROL, 2)) {
+        pci_bridge_update_mappings(br);
+    }
+
     pcie_cap_flr_write_config(d, address, val, len);
     pcie_aer_write_config(d, address, val, len);
 
     if (s->sw && s->sw->lut) {
-        pcie_switch_lut_sync_from_port(s->sw->lut, s->station_id,
-                                       s->port_id, d);
+        pcie_switch_lut_sync_from_port_range(s->sw->lut, s->station_id,
+                                             s->port_id, d, address, len);
+    }
+
+    newctl = pci_get_word(d->config + PCI_BRIDGE_CONTROL);
+    if (~oldctl & newctl & PCI_BRIDGE_CTL_BUS_RESET) {
+        const PcieSwitchLutEntry *entry = NULL;
+
+        if (s->sw && s->sw->lut) {
+            entry = pcie_switch_lut_get_entry(s->sw->lut, s->station_id,
+                                              s->port_id);
+        }
+
+        if (entry && entry->enable && entry->type == PCIE_SWITCH_PORT_USP) {
+            /* USP SBR: non-sticky reset same-domain DSPs and their EPs */
+            pcie_switch_hot_reset_domain(s->sw, entry->domain, false);
+        } else {
+            /* DSP SBR: non-sticky reset downstream EPs/bridges behind DSP */
+            pcie_switch_hot_reset_bus(pci_bridge_get_sec_bus(br));
+        }
     }
 }
 
@@ -190,10 +225,14 @@ static void pcie_switch_port_reset(DeviceState *qdev)
     PcieSwitchPortState *s = PCIE_SWITCH_PORT(qdev);
 
     pci_bridge_reset(qdev);
+    pci_set_word(d->config + PCI_IO_BASE_UPPER16, 0);
+    pci_set_word(d->config + PCI_IO_LIMIT_UPPER16, 0);
     pcie_cap_deverr_reset(d);
+    pcie_cap_lnkctl_reset(d);
     pcie_cap_arifwd_reset(d);
 
-    if (s->sw && s->sw->lut) {
+    /* Hot Reset does NOT reset the Lookup Table (cleared via LUT CSRs) */
+    if (!s->in_hot_reset && s->sw && s->sw->lut) {
         pcie_switch_lut_sync_from_port(s->sw->lut, s->station_id,
                                        s->port_id, d);
     }
@@ -252,7 +291,12 @@ static void pcie_switch_port_realize(PCIDevice *d, Error **errp)
     }
     pcie_cap_flr_init(d);
     pcie_cap_deverr_init(d);
+    pcie_cap_lnkctl_init(d);
     pcie_cap_arifwd_init(d);
+
+    /* Expose PCIe LNKCTL2 Target Link Speed (RWS sticky) for Hot Reset tests */
+    pci_word_test_and_set_mask(d->wmask + d->exp.exp_cap + PCI_EXP_LNKCTL2,
+                               PCI_EXP_LNKCTL2_TLS);
 
     rc = pcie_aer_init(d, PCI_ERR_VER, PCIE_SWITCH_PORT_AER_OFFSET,
                        PCI_ERR_SIZEOF, errp);

@@ -440,6 +440,12 @@ static void test_custom_switch_usp(void)
 #define SW_LUT_REG_NUM_ST       0x0008U
 #define SW_LUT_REG_PORTS_ST     0x000CU
 #define SW_LUT_REG_TOTAL_PORTS  0x0010U
+#define SW_LUT_REG_CLR_PORT     0x0020U
+#define SW_LUT_REG_CLR_DOMAIN   0x0024U
+#define SW_LUT_REG_CLR_ALL      0x0028U
+#define SW_LUT_CLR_ALL_TRIG     (1U << 0)
+#define SW_LUT_CLR_CTRL         (1U << 8)
+#define SW_LUT_CLR_DSP_ONLY     (1U << 9)
 #define SW_LUT_ENTRY_BASE       0x1000U
 #define SW_LUT_ENTRY_STRIDE     0x0040U
 #define SW_LUT_OFF_CTRL         0x00U
@@ -1066,6 +1072,321 @@ static void test_bridge_packet_logging(void)
     rmdir(tmpdir);
 }
 
+static void program_port_sticky_and_nonsticky(QTestState *host,
+                                              uint8_t bus, uint8_t dev)
+{
+    /* Non-sticky registers */
+    qtest_writew(host, ecam_addr(bus, dev, 0, PCI_COMMAND),
+                 PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    qtest_writel(host, ecam_addr(bus, dev, 0, PCI_MEMORY_BASE), 0xefe0e000U);
+    qtest_writew(host, ecam_addr(bus, dev, 0, 0x70 + PCI_EXP_DEVCTL),
+                 PCI_EXP_DEVCTL_CERE | PCI_EXP_DEVCTL_URRE);
+    qtest_writew(host, ecam_addr(bus, dev, 0, 0x70 + PCI_EXP_LNKCTL),
+                 PCI_EXP_LNKCTL_CCC);
+    qtest_writew(host, ecam_addr(bus, dev, 0, 0x70 + PCI_EXP_DEVCTL2),
+                 PCI_EXP_DEVCTL2_ARI);
+
+    /* Sticky registers (AER RWS + PCIe LNKCTL2 TLS) */
+    qtest_writel(host, ecam_addr(bus, dev, 0, 0x100 + PCI_ERR_UNCOR_MASK),
+                 0x00000010U);
+    qtest_writel(host, ecam_addr(bus, dev, 0, 0x100 + PCI_ERR_UNCOR_SEVER),
+                 0x00000020U);
+    qtest_writel(host, ecam_addr(bus, dev, 0, 0x100 + PCI_ERR_COR_MASK),
+                 0x00000040U);
+    qtest_writel(host, ecam_addr(bus, dev, 0, 0x100 + PCI_ERR_CAP),
+                 PCI_ERR_CAP_ECRC_GENE | PCI_ERR_CAP_ECRC_CHKE);
+    qtest_writew(host, ecam_addr(bus, dev, 0, 0x70 + PCI_EXP_LNKCTL2), 0x0003U);
+}
+
+static void assert_port_nonsticky_reset_and_sticky_kept(QTestState *sw,
+                                                        uint32_t st,
+                                                        uint32_t pt)
+{
+    uint32_t bus_reg = qtest_readl(
+        sw, sw_station_cfg_addr(st, pt, PCI_PRIMARY_BUS));
+    uint32_t mem_win = qtest_readl(
+        sw, sw_station_cfg_addr(st, pt, PCI_MEMORY_BASE));
+    uint16_t cmd = qtest_readw(sw, sw_station_cfg_addr(st, pt, PCI_COMMAND));
+    uint16_t devctl = qtest_readw(
+        sw, sw_station_cfg_addr(st, pt, 0x70 + PCI_EXP_DEVCTL));
+    uint16_t lnkctl = qtest_readw(
+        sw, sw_station_cfg_addr(st, pt, 0x70 + PCI_EXP_LNKCTL));
+    uint16_t devctl2 = qtest_readw(
+        sw, sw_station_cfg_addr(st, pt, 0x70 + PCI_EXP_DEVCTL2));
+    uint16_t lnkctl2 = qtest_readw(
+        sw, sw_station_cfg_addr(st, pt, 0x70 + PCI_EXP_LNKCTL2));
+    uint32_t errcap = qtest_readl(
+        sw, sw_station_cfg_addr(st, pt, 0x100 + PCI_ERR_CAP));
+
+    /* Non-sticky registers must be cleared */
+    g_assert_cmphex(bus_reg & 0x00ffffffU, ==, 0);
+    g_assert_cmphex(mem_win, ==, 0);
+    g_assert_cmphex(cmd, ==, 0);
+    g_assert_cmphex(devctl & (PCI_EXP_DEVCTL_CERE | PCI_EXP_DEVCTL_URRE),
+                    ==, 0);
+    g_assert_cmphex(lnkctl & PCI_EXP_LNKCTL_CCC, ==, 0);
+    g_assert_cmphex(devctl2 & PCI_EXP_DEVCTL2_ARI, ==, 0);
+
+    /* True PCIe Sticky registers must be preserved */
+    g_assert_cmphex(
+        qtest_readl(sw, sw_station_cfg_addr(st, pt,
+                                            0x100 + PCI_ERR_UNCOR_MASK)),
+        ==, 0x00000010U);
+    g_assert_cmphex(
+        qtest_readl(sw, sw_station_cfg_addr(st, pt,
+                                            0x100 + PCI_ERR_UNCOR_SEVER)),
+        ==, 0x00000020U);
+    g_assert_cmphex(
+        qtest_readl(sw, sw_station_cfg_addr(st, pt, 0x100 + PCI_ERR_COR_MASK)),
+        ==, 0x00000040U);
+    g_assert_cmphex(errcap & (PCI_ERR_CAP_ECRC_GENE | PCI_ERR_CAP_ECRC_CHKE),
+                    ==, PCI_ERR_CAP_ECRC_GENE | PCI_ERR_CAP_ECRC_CHKE);
+    g_assert_cmphex(lnkctl2 & PCI_EXP_LNKCTL2_TLS, ==, 0x0003U);
+}
+
+static void test_switch_hot_reset_and_lut_clear(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("pcie-sw-hotrst-XXXXXX", NULL);
+    g_autofree char *cfg_path = g_build_filename(tmpdir, "sw.json", NULL);
+    g_autofree char *sock0 = g_build_filename(tmpdir, "usp0.sock", NULL);
+    g_autofree char *sock1 = g_build_filename(tmpdir, "usp1.sock", NULL);
+    g_autofree char *host_log = g_build_filename(tmpdir, "host.log", NULL);
+    g_autofree char *host_txt = NULL;
+    QTestState *sw;
+    QTestState *host;
+    uint16_t bctl;
+
+    g_assert_nonnull(tmpdir);
+
+    /*
+     * Domain 0: USP s0.p0 -> DSP0 s0.p1 (dev=1, edu), DSP1 s0.p2 (dev=2, td)
+     * Domain 1: USP s1.p0 -> DSP  s1.p1 (dev=1, edu)
+     */
+    write_text_file(
+        cfg_path,
+        "{\n"
+        "  \"num_stations\": 2,\n"
+        "  \"ports_per_station\": 4,\n"
+        "  \"ports\": [\n"
+        "    {\"station\": 0, \"port\": 0, \"enable\": true, \"domain\": 0,"
+        "     \"type\": \"usp\", \"dev_num\": 0},\n"
+        "    {\"station\": 0, \"port\": 1, \"enable\": true, \"domain\": 0,"
+        "     \"type\": \"dsp\", \"dev_num\": 1},\n"
+        "    {\"station\": 0, \"port\": 2, \"enable\": true, \"domain\": 0,"
+        "     \"type\": \"dsp\", \"dev_num\": 2},\n"
+        "    {\"station\": 1, \"port\": 0, \"enable\": true, \"domain\": 1,"
+        "     \"type\": \"usp\", \"dev_num\": 0},\n"
+        "    {\"station\": 1, \"port\": 1, \"enable\": true, \"domain\": 1,"
+        "     \"type\": \"dsp\", \"dev_num\": 1}\n"
+        "  ]\n"
+        "}\n");
+
+    sw = qtest_initf(
+        "-M q35 "
+        "-device pcie-switch,id=sw0,config=%s,mmio-base=0x%" PRIx64 " "
+        "-device edu,id=ep0,bus=sw0.s0.p1,addr=0x0 "
+        "-device pci-testdev,id=ep1,bus=sw0.s0.p2,addr=0x0 "
+        "-device edu,id=ep_d1,bus=sw0.s1.p1,addr=0x0 "
+        "-object pcie-remote-switch,id=swbr0,switch=sw0,station=0,port=0,"
+        "transport=unix,path=%s,server=on "
+        "-object pcie-remote-switch,id=swbr1,switch=sw0,station=1,port=0,"
+        "transport=unix,path=%s,server=on",
+        cfg_path, SW_MMIO_BASE, sock0, sock1);
+
+    host = qtest_initf(
+        "-M q35 "
+        "-device pcie-root-port,id=rp0,bus=pcie.0,addr=0x4,chassis=1,slot=1 "
+        "-device pcie-remote-bridge,id=br0,bus=rp0,addr=0x0,"
+        "transport=unix,path=%s,server=off,log-file=%s,log-format=text "
+        "-device pcie-root-port,id=rp1,bus=pcie.0,addr=0x5,chassis=1,slot=2 "
+        "-device pcie-remote-bridge,id=br1,bus=rp1,addr=0x0,"
+        "transport=unix,path=%s,server=off",
+        sock0, host_log, sock1);
+    q35_enable_ecam(host);
+
+    /* Enumerate Domain 0 [1..4] and Domain 1 [10..12] */
+    cfg_set_buses(host, 0, 4, 0, 0, 1, 4);
+    cfg_set_buses(host, 1, 0, 0, 1, 2, 4);
+    cfg_set_buses(host, 2, 1, 0, 2, 3, 3);
+    cfg_set_buses(host, 2, 2, 0, 2, 4, 4);
+
+    cfg_set_buses(host, 0, 5, 0, 0, 10, 12);
+    cfg_set_buses(host, 10, 0, 0, 10, 11, 12);
+    cfg_set_buses(host, 11, 1, 0, 11, 12, 12);
+
+    /* Program sticky & non-sticky regs on Domain 0 ports + EPs + Domain 1 */
+    program_port_sticky_and_nonsticky(host, 1, 0);
+    program_port_sticky_and_nonsticky(host, 2, 1);
+    program_port_sticky_and_nonsticky(host, 2, 2);
+    qtest_writel(host, ecam_addr(3, 0, 0, PCI_BASE_ADDRESS_0), 0xfe000000U);
+    qtest_writew(host, ecam_addr(3, 0, 0, PCI_COMMAND),
+                 PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    qtest_writel(host, ecam_addr(4, 0, 0, PCI_BASE_ADDRESS_0), 0xfd000000U);
+    qtest_writew(host, ecam_addr(4, 0, 0, PCI_COMMAND), PCI_COMMAND_MEMORY);
+    qtest_writel(host, ecam_addr(12, 0, 0, PCI_BASE_ADDRESS_0), 0xfc000000U);
+    qtest_writew(host, ecam_addr(12, 0, 0, PCI_COMMAND), PCI_COMMAND_MEMORY);
+
+    /*
+     * Case 3: DSP0 SBR (02:01.0) -> resets only ep0; DSP0, DSP1, ep1 intact
+     */
+    bctl = qtest_readw(host, ecam_addr(2, 1, 0, PCI_BRIDGE_CONTROL));
+    qtest_writew(host, ecam_addr(2, 1, 0, PCI_BRIDGE_CONTROL),
+                 bctl | PCI_BRIDGE_CTL_BUS_RESET);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(3, 0, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+    qtest_writew(host, ecam_addr(2, 1, 0, PCI_BRIDGE_CONTROL), bctl);
+
+    /* ep0 non-sticky regs reset */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(3, 0, 0, PCI_BASE_ADDRESS_0)),
+                    ==, 0);
+    g_assert_cmphex(qtest_readw(host, ecam_addr(3, 0, 0, PCI_COMMAND)), ==, 0);
+    /* DSP0 itself & sibling ep1 untouched */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 1, 0, PCI_PRIMARY_BUS))
+                    & 0x00ffffffU, ==, 0x00030302U);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(4, 0, 0, PCI_BASE_ADDRESS_0)),
+                    ==, 0xfd000000U);
+
+    /* Re-program ep0 before USP SBR */
+    qtest_writel(host, ecam_addr(3, 0, 0, PCI_BASE_ADDRESS_0), 0xfe000000U);
+    qtest_writew(host, ecam_addr(3, 0, 0, PCI_COMMAND), PCI_COMMAND_MEMORY);
+
+    /*
+     * Case 2: USP0 SBR (01:00.0) -> resets same-domain DSP0/DSP1 + ep0/ep1;
+     *         USP0 itself, Domain 1, and LUT remain intact!
+     */
+    bctl = qtest_readw(host, ecam_addr(1, 0, 0, PCI_BRIDGE_CONTROL));
+    qtest_writew(host, ecam_addr(1, 0, 0, PCI_BRIDGE_CONTROL),
+                 bctl | PCI_BRIDGE_CTL_BUS_RESET);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 1, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+    qtest_writew(host, ecam_addr(1, 0, 0, PCI_BRIDGE_CONTROL), bctl);
+
+    /* USP0 itself NOT reset */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(1, 0, 0, PCI_PRIMARY_BUS))
+                    & 0x00ffffffU, ==, 0x00040201U);
+    g_assert_cmphex(qtest_readw(host, ecam_addr(1, 0, 0, PCI_COMMAND)),
+                    ==, PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    /* Both same-domain DSPs: non-sticky reset, sticky preserved */
+    assert_port_nonsticky_reset_and_sticky_kept(sw, 0, 1);
+    assert_port_nonsticky_reset_and_sticky_kept(sw, 0, 2);
+    /* LUT NOT reset -> bus 3/4 still routable to verify ep0/ep1 were reset */
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 1,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0x00030302U);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(3, 0, 0, PCI_BASE_ADDRESS_0)),
+                    ==, 0);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(4, 0, 0, PCI_BASE_ADDRESS_0)),
+                    ==, 0);
+    /* Domain 1 untouched */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(12, 0, 0, PCI_BASE_ADDRESS_0)),
+                    ==, 0xfc000000U);
+
+    /* Re-program DSP0/DSP1/ep0/ep1 before Root Port SBR */
+    cfg_set_buses(host, 2, 1, 0, 2, 3, 3);
+    cfg_set_buses(host, 2, 2, 0, 2, 4, 4);
+    program_port_sticky_and_nonsticky(host, 2, 1);
+    program_port_sticky_and_nonsticky(host, 2, 2);
+    qtest_writel(host, ecam_addr(3, 0, 0, PCI_BASE_ADDRESS_0), 0xfe000000U);
+    qtest_writel(host, ecam_addr(4, 0, 0, PCI_BASE_ADDRESS_0), 0xfd000000U);
+
+    /*
+     * Case 1: Root Port rp0 SBR (00:04.0) -> forwarded via RESET (HOT, no CPL)
+     *         resets USP0 + same-domain DSP0/DSP1 + ep0/ep1 (non-sticky);
+     *         Domain 1 and LUT remain intact!
+     */
+    bctl = qtest_readw(host, ecam_addr(0, 4, 0, PCI_BRIDGE_CONTROL));
+    qtest_writew(host, ecam_addr(0, 4, 0, PCI_BRIDGE_CONTROL),
+                 bctl | PCI_BRIDGE_CTL_BUS_RESET);
+    qtest_writew(host, ecam_addr(0, 4, 0, PCI_BRIDGE_CONTROL), bctl);
+
+    /* Ordered read on Host ensures Switch has processed posted RESET frame */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(1, 0, 0, PCI_PRIMARY_BUS))
+                    & 0x00ffffffU, ==, 0);
+
+    assert_port_nonsticky_reset_and_sticky_kept(sw, 0, 0);
+    assert_port_nonsticky_reset_and_sticky_kept(sw, 0, 1);
+    assert_port_nonsticky_reset_and_sticky_kept(sw, 0, 2);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(3, 0, 0, PCI_BASE_ADDRESS_0)),
+                    ==, 0);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(4, 0, 0, PCI_BASE_ADDRESS_0)),
+                    ==, 0);
+    /* Domain 1 completely unaffected */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(10, 0, 0, PCI_PRIMARY_BUS))
+                    & 0x00ffffffU, ==, 0x000c0b0aU);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(12, 0, 0, PCI_BASE_ADDRESS_0)),
+                    ==, 0xfc000000U);
+
+    /*
+     * Case 4: Verify LUT was NOT reset by Hot Reset, and test LUT Clear CSRs
+     */
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 0,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0x00040201U);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 1,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0x00030302U);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 2,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0x00040402U);
+
+    /* Clear single port s0.p2 (port_idx=2), preserving PORT_CTRL */
+    qtest_writel(sw, SW_MMIO_BASE + SW_LUT_REG_CLR_PORT, 2);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 2,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 2, SW_LUT_OFF_CTRL)),
+                    ==, SW_LUT_CTRL_ENABLE | SW_LUT_CTRL_DOMAIN(0) |
+                        SW_LUT_CTRL_DEV(2));
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 1,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0x00030302U);
+
+    /* Clear entire Domain 0 (routing only), Domain 1 untouched */
+    qtest_writel(sw, SW_MMIO_BASE + SW_LUT_REG_CLR_DOMAIN, 0);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 0,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 1,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(0, 0, SW_LUT_OFF_CTRL)),
+                    ==, SW_LUT_CTRL_ENABLE | SW_LUT_CTRL_TYPE_USP |
+                        SW_LUT_CTRL_DOMAIN(0) | SW_LUT_CTRL_DEV(0));
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(1, 0,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0x000c0b0aU);
+    /* After clearing Domain 0 LUT, bus 2 is no longer routed until re-enum */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 1, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+
+    /* Clear Domain 1 DSPs only (USP1 LUT preserved) */
+    qtest_writel(sw, SW_MMIO_BASE + SW_LUT_REG_CLR_DOMAIN,
+                 1 | SW_LUT_CLR_DSP_ONLY);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(1, 1,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(1, 0,
+                                                      SW_LUT_OFF_BUS_NUM)),
+                    ==, 0x000c0b0aU);
+
+    /* Clear port s1.p1 (port_idx=5) including PORT_CTRL */
+    qtest_writel(sw, SW_MMIO_BASE + SW_LUT_REG_CLR_PORT,
+                 5 | SW_LUT_CLR_CTRL);
+    g_assert_cmphex(qtest_readl(sw, sw_lut_entry_addr(1, 1, SW_LUT_OFF_CTRL)),
+                    ==, 0);
+
+    qtest_quit(host);
+    qtest_quit(sw);
+
+    /* Verify Host logged the posted RESET type=HOT frame */
+    g_assert_true(g_file_get_contents(host_log, &host_txt, NULL, NULL));
+    g_assert_nonnull(strstr(host_txt, "RESET type=HOT detail=rp-sbr"));
+
+    unlink(host_log);
+    unlink(cfg_path);
+    rmdir(tmpdir);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1086,6 +1407,8 @@ int main(int argc, char **argv)
                    test_switch_multi_usp_domains);
     qtest_add_func("/pcie-remote-bridge/packet-logging",
                    test_bridge_packet_logging);
+    qtest_add_func("/pcie-remote-bridge/hot-reset-and-lut-clear",
+                   test_switch_hot_reset_and_lut_clear);
 
     return g_test_run();
 }

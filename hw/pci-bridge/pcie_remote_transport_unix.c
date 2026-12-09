@@ -392,8 +392,14 @@ static int unix_send_msg(PcieRemoteTransport *t,
     int rc;
 
     if (!u->peer) {
-        error_setg(errp, "PCIe remote unix transport is not connected");
-        return -ENOTCONN;
+        if (!u->server) {
+            if (unix_try_connect(u, errp) < 0) {
+                return -ENOTCONN;
+            }
+        } else {
+            error_setg(errp, "PCIe remote unix transport is not connected");
+            return -ENOTCONN;
+        }
     }
     if (payload_len > PCIE_REMOTE_MAX_PAYLOAD_SIZE) {
         error_setg(errp, "PCIe remote message payload too large: %u",

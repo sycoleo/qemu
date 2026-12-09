@@ -565,6 +565,217 @@ uint8_t pcie_switch_cfg_write(PcieSwitchState *sw,
 }
 
 /*
+ * True Non-Sticky Hot Reset (PCIe In-Band / Secondary Bus Reset)
+ *
+ * Resets all non-sticky PCI/PCIe configuration registers and device functional
+ * state while preserving true PCIe Sticky registers (AER RWS/RW1CS/ROS and
+ * PCIe LNKCTL2/LNKSTA2). Switch Lookup Table entries are intentionally NOT
+ * reset during Hot Reset (managed via LUT CLR_PORT / CLR_DOMAIN / CLR_ALL).
+ */
+
+typedef struct PcieStickyState {
+    bool has_exp;
+    uint16_t exp_cap;
+    uint16_t lnkctl2;
+    uint16_t lnksta2;
+
+    bool has_aer;
+    uint16_t aer_cap;
+    uint32_t uncor_status;
+    uint32_t uncor_mask;
+    uint32_t uncor_sever;
+    uint32_t cor_status;
+    uint32_t cor_mask;
+    uint32_t err_cap;
+    uint32_t header_log[4];
+} PcieStickyState;
+
+static void pcie_sticky_save(PCIDevice *dev, PcieStickyState *st)
+{
+    memset(st, 0, sizeof(*st));
+
+    if (!pci_is_express(dev)) {
+        return;
+    }
+
+    if (dev->exp.exp_cap) {
+        uint8_t *exp = dev->config + dev->exp.exp_cap;
+
+        st->has_exp = true;
+        st->exp_cap = dev->exp.exp_cap;
+        st->lnkctl2 = pci_get_word(exp + PCI_EXP_LNKCTL2);
+        st->lnksta2 = pci_get_word(exp + PCI_EXP_LNKSTA2);
+    }
+
+    if (dev->exp.aer_cap) {
+        uint8_t *aer = dev->config + dev->exp.aer_cap;
+        int i;
+
+        st->has_aer = true;
+        st->aer_cap = dev->exp.aer_cap;
+        st->uncor_status = pci_get_long(aer + PCI_ERR_UNCOR_STATUS);
+        st->uncor_mask = pci_get_long(aer + PCI_ERR_UNCOR_MASK);
+        st->uncor_sever = pci_get_long(aer + PCI_ERR_UNCOR_SEVER);
+        st->cor_status = pci_get_long(aer + PCI_ERR_COR_STATUS);
+        st->cor_mask = pci_get_long(aer + PCI_ERR_COR_MASK);
+        st->err_cap = pci_get_long(aer + PCI_ERR_CAP);
+        for (i = 0; i < 4; i++) {
+            st->header_log[i] = pci_get_long(aer + PCI_ERR_HEADER_LOG + i * 4);
+        }
+    }
+}
+
+static void pcie_sticky_restore(PCIDevice *dev, const PcieStickyState *st)
+{
+    if (st->has_exp) {
+        uint8_t *exp = dev->config + st->exp_cap;
+
+        pci_set_word(exp + PCI_EXP_LNKCTL2, st->lnkctl2);
+        pci_set_word(exp + PCI_EXP_LNKSTA2, st->lnksta2);
+    }
+
+    if (st->has_aer) {
+        uint8_t *aer = dev->config + st->aer_cap;
+        int i;
+
+        pci_set_long(aer + PCI_ERR_UNCOR_STATUS, st->uncor_status);
+        pci_set_long(aer + PCI_ERR_UNCOR_MASK, st->uncor_mask);
+        pci_set_long(aer + PCI_ERR_UNCOR_SEVER, st->uncor_sever);
+        pci_set_long(aer + PCI_ERR_COR_STATUS, st->cor_status);
+        pci_set_long(aer + PCI_ERR_COR_MASK, st->cor_mask);
+        pci_set_long(aer + PCI_ERR_CAP, st->err_cap);
+        for (i = 0; i < 4; i++) {
+            pci_set_long(aer + PCI_ERR_HEADER_LOG + i * 4, st->header_log[i]);
+        }
+    }
+}
+
+static void pcie_non_sticky_clear_caps(PCIDevice *dev)
+{
+    if (IS_PCI_BRIDGE(dev)) {
+        pci_set_word(dev->config + PCI_IO_BASE_UPPER16, 0);
+        pci_set_word(dev->config + PCI_IO_LIMIT_UPPER16, 0);
+        pci_word_test_and_clear_mask(
+            dev->config + PCI_SEC_STATUS,
+            pci_get_word(dev->w1cmask + PCI_SEC_STATUS));
+    }
+
+    if (pci_is_express(dev) && dev->exp.exp_cap) {
+        uint16_t pos = dev->exp.exp_cap;
+
+        pci_word_test_and_clear_mask(
+            dev->config + pos + PCI_EXP_DEVCTL,
+            pci_get_word(dev->wmask + pos + PCI_EXP_DEVCTL));
+        pci_word_test_and_clear_mask(
+            dev->config + pos + PCI_EXP_DEVSTA,
+            PCI_EXP_DEVSTA_CED | PCI_EXP_DEVSTA_NFED |
+            PCI_EXP_DEVSTA_FED | PCI_EXP_DEVSTA_URD);
+        pci_word_test_and_clear_mask(
+            dev->config + pos + PCI_EXP_LNKCTL,
+            pci_get_word(dev->wmask + pos + PCI_EXP_LNKCTL));
+        pci_word_test_and_clear_mask(
+            dev->config + pos + PCI_EXP_LNKSTA,
+            PCI_EXP_LNKSTA_LBMS | PCI_EXP_LNKSTA_LABS);
+        pci_word_test_and_clear_mask(
+            dev->config + pos + PCI_EXP_DEVCTL2,
+            pci_get_word(dev->wmask + pos + PCI_EXP_DEVCTL2));
+    }
+}
+
+void pcie_switch_hot_reset_device(PCIDevice *dev)
+{
+    PcieStickyState sticky;
+    PcieSwitchPortState *port;
+
+    if (!dev) {
+        return;
+    }
+
+    pcie_sticky_save(dev, &sticky);
+
+    port = (PcieSwitchPortState *)object_dynamic_cast(OBJECT(dev),
+                                                      TYPE_PCIE_SWITCH_PORT);
+    if (port) {
+        port->in_hot_reset = true;
+    }
+
+    pci_device_reset(dev);
+
+    if (port) {
+        port->in_hot_reset = false;
+    }
+
+    pcie_non_sticky_clear_caps(dev);
+    pcie_sticky_restore(dev, &sticky);
+
+    if (IS_PCI_BRIDGE(dev)) {
+        pcie_switch_hot_reset_bus(pci_bridge_get_sec_bus(PCI_BRIDGE(dev)));
+    }
+}
+
+void pcie_switch_hot_reset_bus(PCIBus *bus)
+{
+    int i;
+
+    if (!bus) {
+        return;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(bus->devices); i++) {
+        if (bus->devices[i]) {
+            pcie_switch_hot_reset_device(bus->devices[i]);
+        }
+    }
+}
+
+void pcie_switch_hot_reset_domain(PcieSwitchState *sw, uint8_t domain,
+                                  bool include_usp)
+{
+    uint32_t i;
+
+    if (!sw || !sw->lut) {
+        return;
+    }
+
+    for (i = 0; i < sw->lut->total_ports; i++) {
+        const PcieSwitchLutEntry *e = &sw->lut->entries[i];
+        PcieSwitchPortState *port;
+
+        if (!e->enable || e->domain != domain) {
+            continue;
+        }
+        if (e->type == PCIE_SWITCH_PORT_USP && !include_usp) {
+            continue;
+        }
+
+        port = pcie_switch_get_port(sw,
+                                    i / PCIE_SWITCH_PORTS_PER_STATION,
+                                    i % PCIE_SWITCH_PORTS_PER_STATION);
+        if (port) {
+            pcie_switch_hot_reset_device(PCI_DEVICE(port));
+        }
+    }
+}
+
+void pcie_switch_hot_reset_ingress(PcieSwitchState *sw,
+                                   uint32_t in_station, uint32_t in_port)
+{
+    const PcieSwitchLutEntry *entry;
+
+    if (!sw || !sw->lut) {
+        return;
+    }
+
+    entry = pcie_switch_lut_get_entry(sw->lut, in_station, in_port);
+    if (!entry || !entry->enable || entry->type != PCIE_SWITCH_PORT_USP) {
+        return;
+    }
+
+    /* Root Port SBR resets ingress USP + same-domain DSPs + downstream EPs */
+    pcie_switch_hot_reset_domain(sw, entry->domain, true);
+}
+
+/*
  * Top-Level pcie-switch SysBus Device
  */
 

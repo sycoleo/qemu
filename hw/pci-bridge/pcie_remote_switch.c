@@ -252,7 +252,8 @@ static void pcie_remote_switch_rx_cb(PcieRemoteTransport *t,
         Error *local_err = NULL;
 
         memset(&rsp, 0, sizeof(rsp));
-        rsp.features = cpu_to_le32(PCIE_REMOTE_FEAT_CFG);
+        rsp.features = cpu_to_le32(PCIE_REMOTE_FEAT_CFG |
+                                   PCIE_REMOTE_FEAT_RESET);
         rsp.max_payload = cpu_to_le32(PCIE_REMOTE_MAX_PAYLOAD_SIZE);
         pcie_remote_hdr_init(&rsp_hdr, PCIE_REMOTE_MSG_HELLO,
                              seq_id, sizeof(rsp));
@@ -268,6 +269,22 @@ static void pcie_remote_switch_rx_cb(PcieRemoteTransport *t,
         pcie_remote_switch_handle_cfg(s, t, type, seq_id, payload, payload_len,
                                       rx_ts_us);
         break;
+    case PCIE_REMOTE_MSG_RESET: {
+        PcieRemoteResetReq req;
+
+        /* Posted in-band Hot Reset: execute non-sticky reset, no CPL */
+        if (payload && payload_len == sizeof(req)) {
+            memcpy(&req, payload, sizeof(req));
+            if (req.reset_type == PCIE_REMOTE_RESET_HOT) {
+                if (s->sw) {
+                    pcie_switch_hot_reset_ingress(s->sw, s->station, s->port);
+                } else if (s->usp) {
+                    pcie_switch_hot_reset_device(s->usp);
+                }
+            }
+        }
+        break;
+    }
     default:
         pcie_remote_switch_send_cpl(s, t, seq_id, PCIE_REMOTE_CPL_UR, ~0U,
                                     g_get_monotonic_time() - rx_ts_us,
