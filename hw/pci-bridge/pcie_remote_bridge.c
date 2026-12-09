@@ -22,6 +22,7 @@
 #include "hw/pci/pci_device.h"
 #include "hw/pci/pcie.h"
 #include "hw/qdev-properties.h"
+#include "hw/pci-bridge/pcie_remote_log.h"
 #include "hw/pci-bridge/pcie_remote_proto.h"
 #include "hw/pci-bridge/pcie_remote_transport.h"
 
@@ -35,10 +36,22 @@ struct PcieRemoteBridgeState {
     char *path;
     bool server;
     uint32_t timeout_ms;
+    char *log_file;
+    char *log_format;
 
     PcieRemoteTransport *transport;
+    PcieRemoteLogger *logger;
     uint32_t next_seq;
 };
+
+static void pcie_remote_bridge_link_cb(PcieRemoteTransport *t,
+                                       bool link_up,
+                                       void *opaque)
+{
+    PcieRemoteBridgeState *s = opaque;
+
+    pcie_remote_log_link(s->logger, link_up, s->path);
+}
 
 static uint32_t pcie_remote_bridge_cfg_read(void *opaque, uint8_t bus_num,
                                             uint8_t devfn, uint32_t addr,
@@ -56,19 +69,30 @@ static uint32_t pcie_remote_bridge_cfg_read(void *opaque, uint8_t bus_num,
     uint8_t rp_sec;
     uint8_t cfg_type;
     unsigned eff_len;
+    int64_t t0;
+    int64_t rtt_us;
 
     assert(len <= 4);
 
+    rp_sec = rp ? rp->config[PCI_SECONDARY_BUS] : 0;
+    cfg_type = (rp && bus_num == rp_sec) ? PCIE_REMOTE_CFG_TYPE0
+                                         : PCIE_REMOTE_CFG_TYPE1;
+
     if (!rp || !pci_bridge_bus_in_range(rp, bus_num)) {
+        const char *reason = (rp &&
+                              (pci_get_word(rp->config + PCI_BRIDGE_CONTROL) &
+                               PCI_BRIDGE_CTL_BUS_RESET))
+                             ? "secondary-bus-reset" : "bus-out-of-range";
+        pcie_remote_log_drop(s->logger, "CFG_RD", cfg_type, bus_num, devfn,
+                             (uint16_t)addr, (uint8_t)len, reason, -1);
         return ~0U;
     }
     if (addr >= limit) {
+        pcie_remote_log_drop(s->logger, "CFG_RD", cfg_type, bus_num, devfn,
+                             (uint16_t)addr, (uint8_t)len,
+                             "addr-out-of-range", -1);
         return ~0U;
     }
-
-    rp_sec = rp->config[PCI_SECONDARY_BUS];
-    cfg_type = (bus_num == rp_sec) ? PCIE_REMOTE_CFG_TYPE0
-                                   : PCIE_REMOTE_CFG_TYPE1;
 
     /*
      * Per PCIe Base Spec, on a point-to-point link without ARI forwarding,
@@ -77,6 +101,9 @@ static uint32_t pcie_remote_bridge_cfg_read(void *opaque, uint8_t bus_num,
     if (cfg_type == PCIE_REMOTE_CFG_TYPE0 &&
         PCI_SLOT(devfn) != 0 &&
         !pcie_cap_is_arifwd_enabled(rp)) {
+        pcie_remote_log_drop(s->logger, "CFG_RD", cfg_type, bus_num, devfn,
+                             (uint16_t)addr, (uint8_t)len,
+                             "non-zero-dev-type0", -1);
         return ~0U;
     }
 
@@ -93,17 +120,32 @@ static uint32_t pcie_remote_bridge_cfg_read(void *opaque, uint8_t bus_num,
 
     pcie_remote_hdr_init(&req_hdr, PCIE_REMOTE_MSG_CFG_READ,
                          ++s->next_seq, sizeof(req));
+    pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_TX, &req_hdr, &req,
+                          -1, NULL);
 
+    t0 = g_get_monotonic_time();
     if (pcie_remote_transport_request_sync(s->transport, &req_hdr, &req,
                                            &rsp_hdr, &cpl, sizeof(cpl),
                                            &local_err) < 0) {
+        rtt_us = g_get_monotonic_time() - t0;
+        pcie_remote_log_drop(s->logger, "CFG_RD", cfg_type, bus_num, devfn,
+                             (uint16_t)addr, (uint8_t)eff_len,
+                             error_get_pretty(local_err), rtt_us);
         error_free(local_err);
         return ~0U;
     }
+    rtt_us = g_get_monotonic_time() - t0;
 
     if (le16_to_cpu(rsp_hdr.type) != PCIE_REMOTE_MSG_CPL ||
-        le32_to_cpu(rsp_hdr.payload_len) != sizeof(cpl) ||
-        cpl.status != PCIE_REMOTE_CPL_SC) {
+        le32_to_cpu(rsp_hdr.payload_len) != sizeof(cpl)) {
+        pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_RX, &rsp_hdr, NULL,
+                              rtt_us, "invalid-cpl");
+        return ~0U;
+    }
+
+    pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_RX, &rsp_hdr, &cpl,
+                          rtt_us, NULL);
+    if (cpl.status != PCIE_REMOTE_CPL_SC) {
         return ~0U;
     }
 
@@ -127,23 +169,37 @@ static void pcie_remote_bridge_cfg_write(void *opaque, uint8_t bus_num,
     uint8_t rp_sec;
     uint8_t cfg_type;
     unsigned eff_len;
+    int64_t t0;
+    int64_t rtt_us;
 
     assert(len <= 4);
 
+    rp_sec = rp ? rp->config[PCI_SECONDARY_BUS] : 0;
+    cfg_type = (rp && bus_num == rp_sec) ? PCIE_REMOTE_CFG_TYPE0
+                                         : PCIE_REMOTE_CFG_TYPE1;
+
     if (!rp || !pci_bridge_bus_in_range(rp, bus_num)) {
+        const char *reason = (rp &&
+                              (pci_get_word(rp->config + PCI_BRIDGE_CONTROL) &
+                               PCI_BRIDGE_CTL_BUS_RESET))
+                             ? "secondary-bus-reset" : "bus-out-of-range";
+        pcie_remote_log_drop(s->logger, "CFG_WR", cfg_type, bus_num, devfn,
+                             (uint16_t)addr, (uint8_t)len, reason, -1);
         return;
     }
     if (addr >= limit) {
+        pcie_remote_log_drop(s->logger, "CFG_WR", cfg_type, bus_num, devfn,
+                             (uint16_t)addr, (uint8_t)len,
+                             "addr-out-of-range", -1);
         return;
     }
-
-    rp_sec = rp->config[PCI_SECONDARY_BUS];
-    cfg_type = (bus_num == rp_sec) ? PCIE_REMOTE_CFG_TYPE0
-                                   : PCIE_REMOTE_CFG_TYPE1;
 
     if (cfg_type == PCIE_REMOTE_CFG_TYPE0 &&
         PCI_SLOT(devfn) != 0 &&
         !pcie_cap_is_arifwd_enabled(rp)) {
+        pcie_remote_log_drop(s->logger, "CFG_WR", cfg_type, bus_num, devfn,
+                             (uint16_t)addr, (uint8_t)len,
+                             "non-zero-dev-type0", -1);
         return;
     }
 
@@ -160,11 +216,29 @@ static void pcie_remote_bridge_cfg_write(void *opaque, uint8_t bus_num,
 
     pcie_remote_hdr_init(&req_hdr, PCIE_REMOTE_MSG_CFG_WRITE,
                          ++s->next_seq, sizeof(req));
+    pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_TX, &req_hdr, &req,
+                          -1, NULL);
 
+    t0 = g_get_monotonic_time();
     if (pcie_remote_transport_request_sync(s->transport, &req_hdr, &req,
                                            &rsp_hdr, &cpl, sizeof(cpl),
                                            &local_err) < 0) {
+        rtt_us = g_get_monotonic_time() - t0;
+        pcie_remote_log_drop(s->logger, "CFG_WR", cfg_type, bus_num, devfn,
+                             (uint16_t)addr, (uint8_t)eff_len,
+                             error_get_pretty(local_err), rtt_us);
         error_free(local_err);
+        return;
+    }
+    rtt_us = g_get_monotonic_time() - t0;
+
+    if (le16_to_cpu(rsp_hdr.type) == PCIE_REMOTE_MSG_CPL &&
+        le32_to_cpu(rsp_hdr.payload_len) == sizeof(cpl)) {
+        pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_RX, &rsp_hdr, &cpl,
+                              rtt_us, NULL);
+    } else {
+        pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_RX, &rsp_hdr, NULL,
+                              rtt_us, "invalid-cpl");
     }
 }
 
@@ -178,6 +252,7 @@ static void pcie_remote_bridge_realize(PCIDevice *d, Error **errp)
     PcieRemoteBridgeState *s = PCIE_REMOTE_BRIDGE(d);
     PCIBus *bus = pci_get_bus(d);
     PcieRemoteTransportConfig tcfg;
+    const char *label = DEVICE(d)->id ? DEVICE(d)->id : TYPE_PCIE_REMOTE_BRIDGE;
     int rc;
 
     if (!s->path || !s->path[0]) {
@@ -198,11 +273,16 @@ static void pcie_remote_bridge_realize(PCIDevice *d, Error **errp)
         return;
     }
 
+    s->logger = pcie_remote_log_create(label, s->log_file, s->log_format, errp);
+    if (!s->logger) {
+        return;
+    }
+
     rc = pcie_endpoint_cap_init(d, 0x40);
     if (rc < 0) {
         error_setg(errp, "pcie-remote-bridge: failed to init PCIe cap (%d)",
                    rc);
-        return;
+        goto err_log;
     }
 
     tcfg = (PcieRemoteTransportConfig) {
@@ -214,18 +294,26 @@ static void pcie_remote_bridge_realize(PCIDevice *d, Error **errp)
 
     s->transport = pcie_remote_transport_create(&tcfg, errp);
     if (!s->transport) {
-        pcie_cap_exit(d);
-        return;
+        goto err_cap;
     }
+
+    pcie_remote_transport_set_callbacks(s->transport, NULL,
+                                        pcie_remote_bridge_link_cb, s);
 
     if (pcie_remote_transport_open(s->transport, errp) < 0) {
         pcie_remote_transport_destroy(s->transport);
         s->transport = NULL;
-        pcie_cap_exit(d);
-        return;
+        goto err_cap;
     }
 
     pci_bus_set_remote_cfg_ops(bus, &pcie_remote_bridge_cfg_ops, s);
+    return;
+
+err_cap:
+    pcie_cap_exit(d);
+err_log:
+    pcie_remote_log_destroy(s->logger);
+    s->logger = NULL;
 }
 
 static void pcie_remote_bridge_exit(PCIDevice *d)
@@ -239,6 +327,8 @@ static void pcie_remote_bridge_exit(PCIDevice *d)
 
     pcie_remote_transport_destroy(s->transport);
     s->transport = NULL;
+    pcie_remote_log_destroy(s->logger);
+    s->logger = NULL;
     pcie_cap_exit(d);
 }
 
@@ -248,6 +338,8 @@ static Property pcie_remote_bridge_props[] = {
     DEFINE_PROP_BOOL("server", PcieRemoteBridgeState, server, false),
     DEFINE_PROP_UINT32("timeout-ms", PcieRemoteBridgeState, timeout_ms,
                        PCIE_REMOTE_DEFAULT_TIMEOUT_MS),
+    DEFINE_PROP_STRING("log-file", PcieRemoteBridgeState, log_file),
+    DEFINE_PROP_STRING("log-format", PcieRemoteBridgeState, log_format),
     DEFINE_PROP_END_OF_LIST(),
 };
 

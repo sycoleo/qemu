@@ -1,0 +1,9 @@
+# See docs/devel/tracing.rst for syntax documentation.
+
+# pcie_remote_log.c
+pcie_remote_link(const char *label, const char *state, const char *path) "[%s] LINK_%s path=%s"
+pcie_remote_hello(const char *label, const char *dir, uint32_t seq, uint32_t features, uint32_t max_payload) "[%s] %s seq=%u HELLO features=0x%x max_payload=%u"
+pcie_remote_cfg_req(const char *label, const char *dir, uint32_t seq, const char *op, const char *cfg_type, const char *bdf, uint16_t off, uint8_t size, uint32_t data) "[%s] %s seq=%u %s type=%s bdf=%s off=0x%03x size=%u data=0x%08x"
+pcie_remote_cpl(const char *label, const char *dir, uint32_t seq, const char *status, uint32_t data, int64_t rtt_us, const char *detail) "[%s] %s seq=%u CPL status=%s data=0x%08x rtt=%"PRId64"us detail=%s"
+pcie_remote_msg_raw(const char *label, const char *dir, uint32_t seq, const char *msg_type, uint16_t raw_type, uint32_t payload_len) "[%s] %s seq=%u %s(type=%u) len=%u"
+pcie_remote_drop(const char *label, const char *op, const char *cfg_type, const char *bdf, uint16_t off, uint8_t size, const char *reason, int64_t rtt_us) "[%s] DROP %s type=%s bdf=%s off=0x%03x size=%u reason=%s rtt=%"PRId64"us"

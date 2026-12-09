@@ -30,6 +30,7 @@
 #include "hw/pci/pci_bridge.h"
 #include "hw/pci/pci_device.h"
 #include "hw/pci/pci_host.h"
+#include "hw/pci-bridge/pcie_remote_log.h"
 #include "hw/pci-bridge/pcie_remote_proto.h"
 #include "hw/pci-bridge/pcie_remote_transport.h"
 #include "hw/pci-bridge/pcie_switch.h"
@@ -48,6 +49,8 @@ struct PcieRemoteSwitch {
     char *path;
     bool server;
     uint32_t timeout_ms;
+    char *log_file;
+    char *log_format;
 
     Notifier machine_done;
     bool machine_done_registered;
@@ -58,12 +61,25 @@ struct PcieRemoteSwitch {
     bool dev_listener_registered;
 
     PcieRemoteTransport *transport;
+    PcieRemoteLogger *logger;
 };
 
-static void pcie_remote_switch_send_cpl(PcieRemoteTransport *t,
+static void pcie_remote_switch_link_cb(PcieRemoteTransport *t,
+                                       bool link_up,
+                                       void *opaque)
+{
+    PcieRemoteSwitch *s = opaque;
+
+    pcie_remote_log_link(s->logger, link_up, s->path);
+}
+
+static void pcie_remote_switch_send_cpl(PcieRemoteSwitch *s,
+                                        PcieRemoteTransport *t,
                                         uint32_t seq_id,
                                         uint8_t status,
-                                        uint32_t data)
+                                        uint32_t data,
+                                        int64_t proc_us,
+                                        const char *detail)
 {
     PcieRemoteMsgHdr hdr;
     PcieRemoteCpl cpl;
@@ -74,6 +90,8 @@ static void pcie_remote_switch_send_cpl(PcieRemoteTransport *t,
     cpl.data = cpu_to_le32(data);
 
     pcie_remote_hdr_init(&hdr, PCIE_REMOTE_MSG_CPL, seq_id, sizeof(cpl));
+    pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_TX, &hdr, &cpl,
+                          proc_us, detail);
     if (pcie_remote_transport_send_msg(t, &hdr, &cpl, &local_err) < 0) {
         error_free(local_err);
     }
@@ -122,7 +140,8 @@ static void pcie_remote_switch_handle_cfg(PcieRemoteSwitch *s,
                                           uint16_t msg_type,
                                           uint32_t seq_id,
                                           const void *payload,
-                                          uint32_t payload_len)
+                                          uint32_t payload_len,
+                                          int64_t rx_ts_us)
 {
     PcieRemoteCfgReq req;
     PCIDevice *target;
@@ -132,13 +151,17 @@ static void pcie_remote_switch_handle_cfg(PcieRemoteSwitch *s,
     uint32_t val;
 
     if (payload_len != sizeof(req) || !payload) {
-        pcie_remote_switch_send_cpl(t, seq_id, PCIE_REMOTE_CPL_UR, ~0U);
+        pcie_remote_switch_send_cpl(s, t, seq_id, PCIE_REMOTE_CPL_UR, ~0U,
+                                    g_get_monotonic_time() - rx_ts_us,
+                                    "bad-payload");
         return;
     }
 
     memcpy(&req, payload, sizeof(req));
     if (req.size != 1 && req.size != 2 && req.size != 4) {
-        pcie_remote_switch_send_cpl(t, seq_id, PCIE_REMOTE_CPL_UR, ~0U);
+        pcie_remote_switch_send_cpl(s, t, seq_id, PCIE_REMOTE_CPL_UR, ~0U,
+                                    g_get_monotonic_time() - rx_ts_us,
+                                    "bad-size");
         return;
     }
 
@@ -147,45 +170,64 @@ static void pcie_remote_switch_handle_cfg(PcieRemoteSwitch *s,
 
     if (s->sw) {
         uint8_t status;
+        const char *detail = NULL;
 
         if (msg_type == PCIE_REMOTE_MSG_CFG_READ) {
             status = pcie_switch_cfg_read(s->sw, s->station, s->port,
                                           req.cfg_type, req.bus, req.devfn,
                                           offset, req_limit, req.size, &val);
-            pcie_remote_switch_send_cpl(t, seq_id, status, val);
+            if (status != PCIE_REMOTE_CPL_SC) {
+                detail = "lut-route-miss";
+            }
+            pcie_remote_switch_send_cpl(s, t, seq_id, status, val,
+                                        g_get_monotonic_time() - rx_ts_us,
+                                        detail);
         } else {
             val = le32_to_cpu(req.data);
             status = pcie_switch_cfg_write(s->sw, s->station, s->port,
                                            req.cfg_type, req.bus, req.devfn,
                                            offset, req_limit, val, req.size);
-            pcie_remote_switch_send_cpl(t, seq_id, status, 0);
+            if (status != PCIE_REMOTE_CPL_SC) {
+                detail = "lut-route-miss";
+            }
+            pcie_remote_switch_send_cpl(s, t, seq_id, status, 0,
+                                        g_get_monotonic_time() - rx_ts_us,
+                                        detail);
         }
         return;
     }
 
     target = pcie_remote_switch_route_cfg(s, req.cfg_type, req.bus, req.devfn);
     if (!target) {
-        pcie_remote_switch_send_cpl(t, seq_id, PCIE_REMOTE_CPL_UR, ~0U);
+        pcie_remote_switch_send_cpl(s, t, seq_id, PCIE_REMOTE_CPL_UR, ~0U,
+                                    g_get_monotonic_time() - rx_ts_us,
+                                    "route-miss");
         return;
     }
 
     eff_limit = MIN((uint32_t)req_limit, pci_config_size(target));
     if (offset >= eff_limit) {
         if (msg_type == PCIE_REMOTE_MSG_CFG_READ) {
-            pcie_remote_switch_send_cpl(t, seq_id, PCIE_REMOTE_CPL_SC, ~0U);
+            pcie_remote_switch_send_cpl(s, t, seq_id, PCIE_REMOTE_CPL_SC, ~0U,
+                                        g_get_monotonic_time() - rx_ts_us,
+                                        "offset-oob");
         } else {
-            pcie_remote_switch_send_cpl(t, seq_id, PCIE_REMOTE_CPL_SC, 0);
+            pcie_remote_switch_send_cpl(s, t, seq_id, PCIE_REMOTE_CPL_SC, 0,
+                                        g_get_monotonic_time() - rx_ts_us,
+                                        "offset-oob");
         }
         return;
     }
 
     if (msg_type == PCIE_REMOTE_MSG_CFG_READ) {
         val = pci_host_config_read_common(target, offset, eff_limit, req.size);
-        pcie_remote_switch_send_cpl(t, seq_id, PCIE_REMOTE_CPL_SC, val);
+        pcie_remote_switch_send_cpl(s, t, seq_id, PCIE_REMOTE_CPL_SC, val,
+                                    g_get_monotonic_time() - rx_ts_us, NULL);
     } else {
         val = le32_to_cpu(req.data);
         pci_host_config_write_common(target, offset, eff_limit, val, req.size);
-        pcie_remote_switch_send_cpl(t, seq_id, PCIE_REMOTE_CPL_SC, 0);
+        pcie_remote_switch_send_cpl(s, t, seq_id, PCIE_REMOTE_CPL_SC, 0,
+                                    g_get_monotonic_time() - rx_ts_us, NULL);
     }
 }
 
@@ -198,6 +240,10 @@ static void pcie_remote_switch_rx_cb(PcieRemoteTransport *t,
     uint16_t type = le16_to_cpu(hdr->type);
     uint32_t seq_id = le32_to_cpu(hdr->seq_id);
     uint32_t payload_len = le32_to_cpu(hdr->payload_len);
+    int64_t rx_ts_us = g_get_monotonic_time();
+
+    pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_RX, hdr, payload,
+                          -1, NULL);
 
     switch (type) {
     case PCIE_REMOTE_MSG_HELLO: {
@@ -210,6 +256,8 @@ static void pcie_remote_switch_rx_cb(PcieRemoteTransport *t,
         rsp.max_payload = cpu_to_le32(PCIE_REMOTE_MAX_PAYLOAD_SIZE);
         pcie_remote_hdr_init(&rsp_hdr, PCIE_REMOTE_MSG_HELLO,
                              seq_id, sizeof(rsp));
+        pcie_remote_log_frame(s->logger, PCIE_REMOTE_LOG_TX, &rsp_hdr, &rsp,
+                              g_get_monotonic_time() - rx_ts_us, NULL);
         if (pcie_remote_transport_send_msg(t, &rsp_hdr, &rsp, &local_err) < 0) {
             error_free(local_err);
         }
@@ -217,10 +265,13 @@ static void pcie_remote_switch_rx_cb(PcieRemoteTransport *t,
     }
     case PCIE_REMOTE_MSG_CFG_READ:
     case PCIE_REMOTE_MSG_CFG_WRITE:
-        pcie_remote_switch_handle_cfg(s, t, type, seq_id, payload, payload_len);
+        pcie_remote_switch_handle_cfg(s, t, type, seq_id, payload, payload_len,
+                                      rx_ts_us);
         break;
     default:
-        pcie_remote_switch_send_cpl(t, seq_id, PCIE_REMOTE_CPL_UR, ~0U);
+        pcie_remote_switch_send_cpl(s, t, seq_id, PCIE_REMOTE_CPL_UR, ~0U,
+                                    g_get_monotonic_time() - rx_ts_us,
+                                    "unsupported-msg");
         break;
     }
 }
@@ -243,6 +294,9 @@ static bool pcie_remote_switch_start(PcieRemoteSwitch *s, Error **errp)
 {
     DeviceState *dev;
     PcieRemoteTransportConfig tcfg;
+    const char *obj_id = object_get_canonical_path_component(OBJECT(s));
+    const char *label = (obj_id && obj_id[0]) ? obj_id
+                                              : TYPE_PCIE_REMOTE_SWITCH;
 
     if (s->switch_id && s->switch_id[0]) {
         dev = qdev_find_recursive(sysbus_get_default(), s->switch_id);
@@ -268,6 +322,11 @@ static bool pcie_remote_switch_start(PcieRemoteSwitch *s, Error **errp)
         s->usp = PCI_DEVICE(dev);
     }
 
+    s->logger = pcie_remote_log_create(label, s->log_file, s->log_format, errp);
+    if (!s->logger) {
+        return false;
+    }
+
     s->dev_listener.unrealize = pcie_remote_switch_dev_unrealize;
     device_listener_register(&s->dev_listener);
     s->dev_listener_registered = true;
@@ -281,15 +340,20 @@ static bool pcie_remote_switch_start(PcieRemoteSwitch *s, Error **errp)
 
     s->transport = pcie_remote_transport_create(&tcfg, errp);
     if (!s->transport) {
+        pcie_remote_log_destroy(s->logger);
+        s->logger = NULL;
         return false;
     }
 
     pcie_remote_transport_set_callbacks(s->transport,
-                                        pcie_remote_switch_rx_cb, NULL, s);
+                                        pcie_remote_switch_rx_cb,
+                                        pcie_remote_switch_link_cb, s);
 
     if (pcie_remote_transport_open(s->transport, errp) < 0) {
         pcie_remote_transport_destroy(s->transport);
         s->transport = NULL;
+        pcie_remote_log_destroy(s->logger);
+        s->logger = NULL;
         return false;
     }
 
@@ -463,6 +527,34 @@ static void pcie_remote_switch_set_timeout(Object *obj, Visitor *v,
     }
 }
 
+static char *pcie_remote_switch_get_log_file(Object *obj, Error **errp)
+{
+    return g_strdup(PCIE_REMOTE_SWITCH(obj)->log_file);
+}
+
+static void pcie_remote_switch_set_log_file(Object *obj, const char *val,
+                                            Error **errp)
+{
+    PcieRemoteSwitch *s = PCIE_REMOTE_SWITCH(obj);
+
+    g_free(s->log_file);
+    s->log_file = g_strdup(val);
+}
+
+static char *pcie_remote_switch_get_log_format(Object *obj, Error **errp)
+{
+    return g_strdup(PCIE_REMOTE_SWITCH(obj)->log_format);
+}
+
+static void pcie_remote_switch_set_log_format(Object *obj, const char *val,
+                                              Error **errp)
+{
+    PcieRemoteSwitch *s = PCIE_REMOTE_SWITCH(obj);
+
+    g_free(s->log_format);
+    s->log_format = g_strdup(val);
+}
+
 static void pcie_remote_switch_init(Object *obj)
 {
     PcieRemoteSwitch *s = PCIE_REMOTE_SWITCH(obj);
@@ -486,10 +578,14 @@ static void pcie_remote_switch_finalize(Object *obj)
     }
     pcie_remote_transport_destroy(s->transport);
     s->transport = NULL;
+    pcie_remote_log_destroy(s->logger);
+    s->logger = NULL;
     g_free(s->usp_id);
     g_free(s->switch_id);
     g_free(s->transport_type);
     g_free(s->path);
+    g_free(s->log_file);
+    g_free(s->log_format);
 }
 
 static void pcie_remote_switch_class_init(ObjectClass *klass, void *data)
@@ -525,6 +621,12 @@ static void pcie_remote_switch_class_init(ObjectClass *klass, void *data)
                               pcie_remote_switch_get_timeout,
                               pcie_remote_switch_set_timeout,
                               NULL, NULL);
+    object_class_property_add_str(klass, "log-file",
+                                  pcie_remote_switch_get_log_file,
+                                  pcie_remote_switch_set_log_file);
+    object_class_property_add_str(klass, "log-format",
+                                  pcie_remote_switch_get_log_format,
+                                  pcie_remote_switch_set_log_format);
 }
 
 static const TypeInfo pcie_remote_switch_info = {

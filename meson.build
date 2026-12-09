@@ -3329,6 +3329,7 @@ if have_system
     'hw/nvme',
     'hw/nvram',
     'hw/pci',
+    'hw/pci-bridge',
     'hw/pci-host',
     'hw/ppc',
     'hw/rdma',

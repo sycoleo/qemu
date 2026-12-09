@@ -817,6 +817,10 @@
 #
 # @timeout-ms: synchronous I/O timeout in milliseconds (default: 5000)
 #
+# @log-file: optional packet log destination path, "stderr", or "stdout"
+#
+# @log-format: packet log format, "text" (default) or "json"
+#
 # Since: 8.2
 ##
 { 'struct': 'PcieRemoteSwitchProperties',
@@ -827,7 +831,9 @@
             'path': 'str',
             '*transport': 'str',
             '*server': 'bool',
-            '*timeout-ms': 'uint32' } }
+            '*timeout-ms': 'uint32',
+            '*log-file': 'str',
+            '*log-format': 'str' } }
 
 ##
 # @RngProperties:

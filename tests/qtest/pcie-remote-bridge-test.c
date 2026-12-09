@@ -14,6 +14,9 @@
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "qapi/error.h"
+#include "qapi/qmp/qdict.h"
+#include "qapi/qmp/qjson.h"
 #include "hw/pci/pci_regs.h"
 #include "hw/pci-host/q35.h"
 
@@ -907,6 +910,162 @@ static void test_switch_multi_usp_domains(void)
     rmdir(tmpdir);
 }
 
+static void test_bridge_packet_logging(void)
+{
+    g_autofree char *tmpdir = g_dir_make_tmp("pcie-sw-log-XXXXXX", NULL);
+    g_autofree char *cfg_path = g_build_filename(tmpdir, "sw.json", NULL);
+    g_autofree char *sock_path = g_build_filename(tmpdir, "usp0.sock", NULL);
+    g_autofree char *host_log = g_build_filename(tmpdir, "host.log", NULL);
+    g_autofree char *sw_log = g_build_filename(tmpdir, "sw.jsonl", NULL);
+    g_autofree char *host_txt = NULL;
+    g_autofree char *sw_txt = NULL;
+    g_auto(GStrv) lines = NULL;
+    QTestState *sw;
+    QTestState *host;
+    uint16_t bctl;
+    int i;
+    bool saw_sw_link_up = false;
+    bool saw_sw_cfg_rd = false;
+    bool saw_sw_cfg_wr = false;
+    bool saw_sw_cpl_sc = false;
+    bool saw_sw_cpl_ur = false;
+
+    g_assert_nonnull(tmpdir);
+
+    write_text_file(
+        cfg_path,
+        "{\n"
+        "  \"num_stations\": 1,\n"
+        "  \"ports_per_station\": 4,\n"
+        "  \"ports\": [\n"
+        "    {\"station\": 0, \"port\": 0, \"enable\": true, \"domain\": 0,"
+        "     \"type\": \"usp\", \"dev_num\": 0},\n"
+        "    {\"station\": 0, \"port\": 1, \"enable\": true, \"domain\": 0,"
+        "     \"type\": \"dsp\", \"dev_num\": 1}\n"
+        "  ]\n"
+        "}\n");
+
+    sw = qtest_initf(
+        "-M q35 -trace pcie_remote_* "
+        "-device pcie-switch,id=sw0,config=%s,mmio-base=0x%" PRIx64 " "
+        "-device edu,id=ep0,bus=sw0.s0.p1,addr=0x0 "
+        "-object pcie-remote-switch,id=swbr0,switch=sw0,station=0,port=0,"
+        "transport=unix,path=%s,server=on,"
+        "log-file=%s,log-format=json",
+        cfg_path, SW_MMIO_BASE, sock_path, sw_log);
+
+    host = qtest_initf(
+        "-M q35 -trace pcie_remote_* "
+        "-device pcie-root-port,id=rp0,bus=pcie.0,addr=0x%x,chassis=1,slot=1 "
+        "-device pcie-remote-bridge,id=br0,bus=rp0,addr=0x0,"
+        "transport=unix,path=%s,server=off,"
+        "log-file=%s,log-format=text",
+        RP_SLOT, sock_path, host_log);
+    q35_enable_ecam(host);
+
+    /* Configure RP window and issue Type 0 CfgRd + CfgWr + local DROP */
+    cfg_set_buses(host, 0, RP_SLOT, 0, 0, 1, 3);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(1, 0, 0, PCI_VENDOR_ID)),
+                    ==, (0x5357U << 16) | 0x1b36U);
+    /* Non-zero dev on Type 0 -> Host local DROP */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(1, 1, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+
+    /* Program USP buses -> Type 1 CfgRd hit + LUT miss UR */
+    cfg_set_buses(host, 1, 0, 0, 1, 2, 3);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 1, 0, PCI_VENDOR_ID)),
+                    ==, (0x5358U << 16) | 0x1b36U);
+    /* Unmapped DSP dev=4 -> Switch returns CPL status=UR (lut-route-miss) */
+    g_assert_cmphex(qtest_readl(host, ecam_addr(2, 4, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+
+    /* Trigger Secondary Bus Reset -> Host local DROP (secondary-bus-reset) */
+    bctl = qtest_readw(host, ecam_addr(0, RP_SLOT, 0, PCI_BRIDGE_CONTROL));
+    qtest_writew(host, ecam_addr(0, RP_SLOT, 0, PCI_BRIDGE_CONTROL),
+                 bctl | PCI_BRIDGE_CTL_BUS_RESET);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(1, 0, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+    qtest_writew(host, ecam_addr(0, RP_SLOT, 0, PCI_BRIDGE_CONTROL), bctl);
+
+    /* Quit Switch first, then probe Host to trigger LINK_DOWN & DROP */
+    qtest_quit(sw);
+    g_assert_cmphex(qtest_readl(host, ecam_addr(1, 0, 0, PCI_VENDOR_ID)),
+                    ==, 0xffffffffU);
+    qtest_quit(host);
+
+    /* Verify Host text log contents */
+    g_assert_true(g_file_get_contents(host_log, &host_txt, NULL, NULL));
+    g_assert_nonnull(strstr(host_txt, "[br0] LINK_UP path="));
+    g_assert_nonnull(strstr(host_txt, "[br0] TX seq=1 CFG_RD type=T0 "
+                                      "bdf=01:00.0 off=0x000 size=4 lim=4096"));
+    g_assert_nonnull(strstr(host_txt, "[br0] RX seq=1 CPL status=SC "
+                                      "data=0x53571b36 rtt="));
+    g_assert_nonnull(strstr(host_txt, "[br0] DROP CFG_RD type=T0 bdf=01:01.0 "
+                                      "off=0x000 size=4 "
+                                      "reason=non-zero-dev-type0"));
+    g_assert_nonnull(strstr(host_txt, "CFG_WR type=T0 bdf=01:00.0 off=0x018 "
+                                      "size=4 lim=4096 data=0x00030201"));
+    g_assert_nonnull(strstr(host_txt, "CPL status=UR data=0xffffffff"));
+    g_assert_nonnull(strstr(host_txt, "reason=secondary-bus-reset"));
+    g_assert_nonnull(strstr(host_txt, "[br0] LINK_DOWN path="));
+
+    /* Verify Switch JSONL log: every non-empty line must be valid JSON */
+    g_assert_true(g_file_get_contents(sw_log, &sw_txt, NULL, NULL));
+    lines = g_strsplit(sw_txt, "\n", -1);
+    for (i = 0; lines[i]; i++) {
+        QObject *obj;
+        QDict *d;
+        const char *label;
+        const char *event;
+        const char *type;
+        const char *status;
+        const char *detail;
+
+        if (!lines[i][0]) {
+            continue;
+        }
+        obj = qobject_from_json(lines[i], &error_abort);
+        d = qobject_to(QDict, obj);
+        g_assert_nonnull(d);
+        g_assert_true(qdict_haskey(d, "ts_us"));
+        label = qdict_get_try_str(d, "label");
+        g_assert_cmpstr(label, ==, "swbr0");
+
+        event = qdict_get_try_str(d, "event");
+        type = qdict_get_try_str(d, "type");
+        status = qdict_get_try_str(d, "status");
+        detail = qdict_get_try_str(d, "detail");
+
+        if (g_strcmp0(event, "LINK_UP") == 0) {
+            saw_sw_link_up = true;
+        } else if (g_strcmp0(type, "CFG_RD") == 0) {
+            saw_sw_cfg_rd = true;
+        } else if (g_strcmp0(type, "CFG_WR") == 0) {
+            saw_sw_cfg_wr = true;
+        } else if (g_strcmp0(type, "CPL") == 0) {
+            g_assert_true(qdict_haskey(d, "rtt_us"));
+            if (g_strcmp0(status, "SC") == 0) {
+                saw_sw_cpl_sc = true;
+            } else if (g_strcmp0(status, "UR") == 0 &&
+                       g_strcmp0(detail, "lut-route-miss") == 0) {
+                saw_sw_cpl_ur = true;
+            }
+        }
+        qobject_unref(obj);
+    }
+
+    g_assert_true(saw_sw_link_up);
+    g_assert_true(saw_sw_cfg_rd);
+    g_assert_true(saw_sw_cfg_wr);
+    g_assert_true(saw_sw_cpl_sc);
+    g_assert_true(saw_sw_cpl_ur);
+
+    unlink(host_log);
+    unlink(sw_log);
+    unlink(cfg_path);
+    rmdir(tmpdir);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -925,6 +1084,8 @@ int main(int argc, char **argv)
                    test_switch_lut_routing_and_enum);
     qtest_add_func("/pcie-remote-bridge/switch-multi-usp-domains",
                    test_switch_multi_usp_domains);
+    qtest_add_func("/pcie-remote-bridge/packet-logging",
+                   test_bridge_packet_logging);
 
     return g_test_run();
 }
